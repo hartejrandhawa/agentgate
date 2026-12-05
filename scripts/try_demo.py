@@ -1,12 +1,14 @@
 """Try the demo server by hand: list its tools and call each one.
 
 Run from the repo root:
-    uv run python scripts/try_demo.py
+    uv run python scripts/try_demo.py            # talk to the demo server directly
+    uv run python scripts/try_demo.py --proxy    # same calls, but through agentgate
 
-It launches the demo server as a subprocess and talks to it over stdio,
-exactly the way Claude Code (and later the agentgate proxy) will.
+It launches the server as a subprocess and talks to it over stdio,
+exactly the way Claude Code does.
 """
 
+import argparse
 import asyncio
 import sys
 
@@ -20,13 +22,25 @@ def show(label: str, result) -> None:
     print(f"  {label:<38} [{status}] {text}")
 
 
-async def main() -> None:
+async def main(via_proxy: bool) -> None:
     # sys.executable is the Python running this script (the project's .venv),
     # so the subprocess sees the same installed packages.
-    server = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "agentgate.demo_server", "--workspace", "demo_workspace"],
-    )
+    demo_server_args = ["-m", "agentgate.demo_server", "--workspace", "demo_workspace"]
+    if via_proxy:
+        # Start agentgate, and tell it to start the demo server behind it.
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=[
+                "-m",
+                "agentgate.cli",
+                "proxy",
+                "--",
+                sys.executable,
+                *demo_server_args,
+            ],
+        )
+    else:
+        server = StdioServerParameters(command=sys.executable, args=demo_server_args)
 
     # `async with` starts the subprocess and does the MCP handshake on entry,
     # and shuts the subprocess down on exit, even if something fails.
@@ -90,4 +104,8 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--proxy", action="store_true", help="go through the agentgate proxy"
+    )
+    asyncio.run(main(via_proxy=parser.parse_args().proxy))
