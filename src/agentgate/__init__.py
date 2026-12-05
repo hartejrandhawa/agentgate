@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from agentgate!")
+"""agentgate: a guardrail proxy for AI agents' MCP tool calls."""
