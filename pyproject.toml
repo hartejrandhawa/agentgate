@@ -1,0 +1,19 @@
+[project]
+name = "agentgate"
+version = "0.1.0"
+description = "A guardrail proxy for AI agents: logs, policies, approvals and undo for MCP tool calls"
+readme = "README.md"
+authors = [
+    { name = "Hartej Randhawa", email = "HartejR03@gmail.com" }
+]
+requires-python = ">=3.15"
+dependencies = [
+    "mcp>=2.3,<3",
+]
+
+[project.scripts]
+agentgate = "agentgate:main"
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14.0"]
+build-backend = "uv_build"

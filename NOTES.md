@@ -1,0 +1,47 @@
+# MCP SDK notes (mcp 2.3.0, checked against the installed source)
+
+The docs left a few things unclear, so these were confirmed by reading
+`.venv/lib/python3.15/site-packages/mcp/` directly.
+
+## Server side
+
+- High-level server: `from mcp.server import MCPServer` (this was `FastMCP` in 1.x).
+  Importing `mcp.server.fastmcp` raises an error that points to the migration guide.
+- `MCPServer.run()` with no arguments serves over **stdio**.
+- Low-level server: `from mcp.server import Server`. Handlers are passed to the constructor:
+  ```python
+  server = Server("agentgate", on_list_tools=list_tools, on_call_tool=call_tool)
+  # async def list_tools(ctx, params: PaginatedRequestParams | None) -> ListToolsResult
+  # async def call_tool(ctx, params: CallToolRequestParams) -> CallToolResult
+  ```
+- Running the low-level server over stdio:
+  ```python
+  from mcp.server.stdio import stdio_server
+
+  async with stdio_server() as (read_stream, write_stream):
+      await server.run(read_stream, write_stream, server.create_initialization_options())
+  ```
+- While `stdio_server()` is active, the SDK points file descriptor 1 (stdout) at stderr,
+  so a stray `print()` can't corrupt the protocol. We still send all our logs to stderr
+  on purpose rather than relying on that.
+
+## Client side
+
+- `from mcp import Client, StdioServerParameters, MCPError`
+- `Client(...)` accepts a URL, a `StdioServerParameters` (launches a subprocess),
+  or a **`Server` / `MCPServer` object for in-process connections**. That last option
+  makes tests easy: no subprocess needed.
+- `StdioServerParameters(command, args=[], env=None, cwd=None, ...)`. The child process
+  only inherits an allow-list of env vars (PATH, HOME, ...). Pass anything else with `env=`.
+- `await client.call_tool(name, arguments, read_timeout_seconds=None, ...)` returns a `CallToolResult`.
+  The default timeout comes from `Client(read_timeout_seconds=...)`, which is `None`.
+- `CallToolResult` fields are snake_case: `content`, `structured_content`, `is_error`.
+- A tool error comes back as `is_error=True` (no exception). `MCPError` is raised only
+  for protocol-level (JSON-RPC) errors.
+- `Client` has a response cache (`cache=CacheConfig()`). **To check in M2:** make sure it never
+  caches `tools/call` results, since every call must reach the policy check.
+
+## Misc
+
+- There is no `mcp.__version__`. Use `importlib.metadata.version("mcp")`.
+- Python 3.15 works; every dependency installed without problems.
