@@ -53,9 +53,12 @@ If `uv run python -c "import agentgate"` fails, check:
 ls -lO .venv/lib/python3.15/site-packages/agentgate.pth   # does it say "hidden"?
 ```
 Python 3.13+ skips `.pth` files that have macOS's `hidden` flag, and the editable install
-relies on `agentgate.pth` to put `src/` on the import path. During M1, something
-(not uv: reinstalling didn't bring the flag back) had set the flag on everything in `.venv`.
-Fix:
+relies on `agentgate.pth` to put `src/` on the import path.
+
+**Cause:** `~/Documents` is synced by iCloud Drive, and iCloud keeps setting the `hidden`
+flag on everything inside dot-folders like `.venv`. Clearing it works only until iCloud
+sets it again:
 ```bash
 chflags -R nohidden .venv
 ```
+The lasting fix is to keep the project (or at least `.venv`) somewhere iCloud doesn't sync.
