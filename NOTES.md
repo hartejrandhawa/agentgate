@@ -45,3 +45,17 @@ The docs left a few things unclear, so these were confirmed by reading
 
 - There is no `mcp.__version__`. Use `importlib.metadata.version("mcp")`.
 - Python 3.15 works; every dependency installed without problems.
+
+## Gotcha: "No module named 'agentgate'" on macOS
+
+If `uv run python -c "import agentgate"` fails, check:
+```bash
+ls -lO .venv/lib/python3.15/site-packages/agentgate.pth   # does it say "hidden"?
+```
+Python 3.13+ skips `.pth` files that have macOS's `hidden` flag, and the editable install
+relies on `agentgate.pth` to put `src/` on the import path. During M1, something
+(not uv: reinstalling didn't bring the flag back) had set the flag on everything in `.venv`.
+Fix:
+```bash
+chflags -R nohidden .venv
+```
