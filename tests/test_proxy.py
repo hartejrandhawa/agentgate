@@ -1,4 +1,4 @@
-"""Check that every call through the proxy lands in the call log.
+"""End-to-end tests for the proxy: the call log and policy enforcement.
 
 No subprocesses here: the MCP Client can connect to a server object
 in-process, so the "upstream" is the demo server running inside the test.
@@ -13,6 +13,7 @@ from mcp.types import CallToolRequestParams
 
 from agentgate import db
 from agentgate.demo_server import create_server
+from agentgate.policy import Policy
 from agentgate.proxy import AgentGate
 
 # Run the `async def` tests below with anyio (installed with the MCP SDK).
@@ -33,11 +34,17 @@ def conn(tmp_path):
 
 
 @pytest.fixture
-async def gate(tmp_path, conn):
-    """An AgentGate wired to an in-process demo server and the test database."""
+def policy():
+    """Allow everything. TestPolicyEnforcement below swaps in a stricter one."""
+    return Policy(default="allow")
+
+
+@pytest.fixture
+async def gate(tmp_path, conn, policy):
+    """An AgentGate wired to an in-process demo server, the test DB and a policy."""
     demo = create_server(tmp_path / "workspace")
     async with Client(demo) as upstream:
-        yield AgentGate(upstream, conn)
+        yield AgentGate(upstream, conn, policy)
 
 
 async def call(gate: AgentGate, tool: str, args: dict):
@@ -88,3 +95,77 @@ async def test_every_call_gets_its_own_row(gate, conn):
 
     tools = [row["tool"] for row in db.recent_calls(conn)]
     assert tools == ["delete_file", "list_files", "write_file"]  # newest first
+
+
+class TestPolicyEnforcement:
+    """The proxy obeys the policy and records each decision."""
+
+    # A fixture defined inside a class replaces the module-level fixture of
+    # the same name, for the tests in this class only. So here `gate` is
+    # built with this policy instead of the allow-everything one.
+    @pytest.fixture
+    def policy(self):
+        return Policy.model_validate(
+            {
+                "default": "allow",
+                "tools": {
+                    "send_email": {"action": "deny"},
+                    "pay_invoice": {
+                        "action": "allow",
+                        "rules": [
+                            {
+                                "when": {"arg": "amount", "op": ">", "value": 100},
+                                "action": "require_approval",
+                            }
+                        ],
+                    },
+                },
+            }
+        )
+
+    async def test_denied_call_never_reaches_upstream(self, gate, conn):
+        result = await call(gate, "send_email", {"to": "a@b.c", "subject": "s", "body": "b"})
+
+        assert result.is_error
+        assert "blocked by policy" in result.content[0].text  # type: ignore[union-attr]
+        [row] = db.recent_calls(conn)
+        assert row["status"] == "denied"
+        assert row["decision"] == "deny"
+        assert row["rule"] == "tools.send_email"
+        assert row["duration_ms"] is None  # never forwarded
+
+    async def test_small_payment_goes_through(self, gate, conn):
+        result = await call(gate, "pay_invoice", {"invoice_id": "INV-1", "amount": 50})
+
+        assert not result.is_error
+        [row] = db.recent_calls(conn)
+        assert row["status"] == "completed"
+        assert row["decision"] == "allow"
+        assert row["rule"] == "tools.pay_invoice"
+
+    async def test_large_payment_is_held(self, gate, conn):
+        result = await call(gate, "pay_invoice", {"invoice_id": "INV-2", "amount": 500})
+
+        assert result.is_error
+        assert "needs human approval" in result.content[0].text  # type: ignore[union-attr]
+        [row] = db.recent_calls(conn)
+        assert row["status"] == "denied"
+        assert row["decision"] == "require_approval"
+        assert row["rule"].startswith("tools.pay_invoice.rules[0]")
+
+    @pytest.mark.parametrize("sneaky_amount", ["500", "NaN", "lots", True])
+    async def test_odd_amounts_cannot_sneak_past_the_rule(self, gate, conn, sneaky_amount):
+        # Without a policy, the demo server pays "500" as 500.00 and even
+        # pays "NaN". Through the proxy, none of these may go through.
+        result = await call(gate, "pay_invoice", {"invoice_id": "X", "amount": sneaky_amount})
+
+        assert result.is_error
+        [row] = db.recent_calls(conn)
+        assert row["status"] == "denied"
+
+    async def test_unlisted_tool_uses_the_default(self, gate, conn):
+        await call(gate, "list_files", {})
+
+        [row] = db.recent_calls(conn)
+        assert row["decision"] == "allow"
+        assert row["rule"] == "default"
