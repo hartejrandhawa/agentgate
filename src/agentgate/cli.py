@@ -1,6 +1,6 @@
 """The `agentgate` command line.
 
-    agentgate proxy -- <command that starts the real MCP server...>
+    agentgate proxy [--db FILE] -- <command that starts the real MCP server...>
 
 Everything after `--` is the upstream server's command, for example:
     agentgate proxy -- python -m agentgate.demo_server
@@ -25,6 +25,11 @@ def main() -> None:
         "proxy", help="run the proxy in front of an MCP server"
     )
     proxy_parser.add_argument(
+        "--db",
+        default="agentgate.db",
+        help="SQLite file to log calls to (default: ./agentgate.db)",
+    )
+    proxy_parser.add_argument(
         "upstream",
         nargs=argparse.REMAINDER,  # take every remaining word, flags included
         help="command that starts the upstream MCP server (put it after --)",
@@ -46,7 +51,7 @@ def main() -> None:
             parser.error(
                 "give the upstream server command after --, e.g. agentgate proxy -- python -m agentgate.demo_server"
             )
-        asyncio.run(run_proxy(upstream))
+        asyncio.run(run_proxy(upstream, db_path=args.db))
 
 
 # Lets `python -m agentgate.cli ...` work too, not just the `agentgate` command.
