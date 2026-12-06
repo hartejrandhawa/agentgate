@@ -1,0 +1,30 @@
+# agentgate policy for the demo server.
+# Use it with:  agentgate proxy --policy policy.example.yaml -- <upstream command>
+
+# What to do with tools that aren't listed under `tools:`.
+default: allow
+
+# How long a call waits for approval in the dashboard before it's rejected.
+# (Approvals arrive in milestone 5; until then require_approval blocks the call.)
+approval_timeout_seconds: 120
+
+tools:
+  read_file:   { action: allow }
+  list_files:  { action: allow }
+
+  # `undo` tells agentgate to snapshot the file first, so the call can be
+  # undone from the dashboard (milestone 6).
+  write_file:  { action: allow,            undo: { type: file, path_arg: path } }
+  delete_file: { action: require_approval, undo: { type: file, path_arg: path } }
+
+  send_email:  { action: deny }
+
+  pay_invoice:
+    action: allow                 # used when no rule below matches
+    rules:                        # checked top to bottom, first match wins
+      - when: { arg: amount, op: ">", value: 100 }
+        action: require_approval
+
+# Operators for `op`:  ==  !=  >  >=  <  <=  in  contains
+#   in:       the argument is one of a list, e.g. value: [a@x.com, b@x.com]
+#   contains: text contains a substring, or a list contains an item

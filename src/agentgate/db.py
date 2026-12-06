@@ -10,7 +10,8 @@ A call's life in the table:
     finish_call()  -> status "completed"  (upstream answered; is_error says
                                            whether the tool itself failed)
                    or status "failed"     (upstream never answered properly)
-Later milestones add "denied", "pending", "approved", "rejected", "timed_out".
+                   or status "denied"     (the policy blocked it; never forwarded)
+Later milestones add "pending", "approved", "rejected", "timed_out".
 """
 
 import json
@@ -26,9 +27,9 @@ CREATE TABLE IF NOT EXISTS calls (
     ts          TEXT    NOT NULL,   -- when the call arrived, ISO 8601 in UTC
     tool        TEXT    NOT NULL,
     args_json   TEXT    NOT NULL,   -- the arguments, as JSON text
-    status      TEXT    NOT NULL,   -- received / completed / failed (more later)
-    decision    TEXT,               -- policy decision (filled in from M4)
-    rule        TEXT,               -- which policy rule matched (from M4)
+    status      TEXT    NOT NULL,   -- received / completed / failed / denied (more later)
+    decision    TEXT,               -- policy decision: allow / deny / require_approval
+    rule        TEXT,               -- which part of the policy decided
     result_json TEXT,               -- what we sent back to the agent, as JSON
     is_error    INTEGER,            -- 1 if the tool reported an error, 0 if not
     duration_ms REAL                -- how long upstream took
@@ -80,6 +81,16 @@ def insert_call(conn: sqlite3.Connection, tool: str, args: dict) -> int:
     # (to readers and to the type checker).
     assert cursor.lastrowid is not None
     return cursor.lastrowid
+
+
+def set_decision(
+    conn: sqlite3.Connection, call_id: int, decision: str, rule: str
+) -> None:
+    """Record what the policy decided for a call, and why."""
+    conn.execute(
+        "UPDATE calls SET decision = ?, rule = ? WHERE id = ?",
+        (decision, rule, call_id),
+    )
 
 
 def finish_call(
