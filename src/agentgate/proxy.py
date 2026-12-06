@@ -6,11 +6,13 @@ To the agent, agentgate *is* the tool server: it offers the upstream
 server's tools under the same names. Every call goes through
 AgentGate.call_tool before it reaches the upstream server, which is the
 spot where later milestones add logging, policy checks, approvals and
-undo snapshots. For now (milestone 2) it only forwards and logs to stderr.
+undo snapshots. So far it forwards each call and records it in the SQLite
+call log (see db.py).
 """
 
 import logging
 import os
+import sqlite3
 import time
 
 from mcp import Client, MCPError, StdioServerParameters
@@ -23,6 +25,8 @@ from mcp.types import (
     PaginatedRequestParams,
     TextContent,
 )
+
+from agentgate import db
 
 # Logs go to stderr. Stdout is reserved for MCP messages to the agent.
 logger = logging.getLogger("agentgate.proxy")
@@ -46,9 +50,11 @@ class AgentGate:
     the policy, ...) and the request handlers need access to all of it.
     """
 
-    def __init__(self, upstream: Client):
+    def __init__(self, upstream: Client, conn: sqlite3.Connection):
         # An already-connected MCP client for the real tool server.
         self.upstream = upstream
+        # The open call-log database (see db.py).
+        self.conn = conn
 
     async def list_tools(
         self, ctx: ServerRequestContext, params: PaginatedRequestParams | None
@@ -64,10 +70,14 @@ class AgentGate:
     async def call_tool(
         self, ctx: ServerRequestContext, params: CallToolRequestParams
     ) -> CallToolResult:
-        """Handle one tool call from the agent: forward it upstream and return the result."""
+        """Handle one tool call from the agent: log it, forward it upstream, log the result."""
         tool = params.name
         args = params.arguments or {}
-        logger.info("-> %s %s", tool, args)
+
+        # Write the row *before* forwarding. If the upstream call hangs or the
+        # proxy crashes, the log still shows the call arrived ("received").
+        call_id = db.insert_call(self.conn, tool, args)
+        logger.info("-> #%d %s %s", call_id, tool, args)
 
         # perf_counter is a clock meant for measuring durations (it never jumps
         # backwards the way the wall clock can when the system time changes).
@@ -78,21 +88,44 @@ class AgentGate:
             # A protocol-level failure (e.g. the upstream server crashed).
             # Tool errors like "file not found" don't land here: they come
             # back as a normal result with is_error=True.
-            logger.error("upstream failed for %s: %s", tool, exc)
-            return error_result(f"upstream server error: {exc}")
+            duration_ms = (time.perf_counter() - start) * 1000
+            logger.error("upstream failed for #%d %s: %s", call_id, tool, exc)
+            result = error_result(f"upstream server error: {exc}")
+            self._finish(call_id, "failed", result, duration_ms)
+            return result
 
         duration_ms = (time.perf_counter() - start) * 1000
+        self._finish(call_id, "completed", result, duration_ms)
         logger.info(
-            "<- %s %s in %.0f ms",
+            "<- #%d %s %s in %.0f ms",
+            call_id,
             tool,
             "ERROR" if result.is_error else "ok",
             duration_ms,
         )
         return result
 
+    def _finish(
+        self, call_id: int, status: str, result: CallToolResult, duration_ms: float
+    ) -> None:
+        """Save how a call ended. (The leading _ marks it as internal to this class.)"""
+        db.finish_call(
+            self.conn,
+            call_id,
+            status=status,
+            # CallToolResult is a pydantic model, so it can turn itself into
+            # JSON. We store exactly what the agent received.
+            result_json=result.model_dump_json(by_alias=True, exclude_none=True),
+            is_error=bool(result.is_error),
+            duration_ms=duration_ms,
+        )
 
-async def run_proxy(upstream_command: list[str]) -> None:
+
+async def run_proxy(upstream_command: list[str], db_path: str) -> None:
     """Start the upstream server, then serve the agent over our own stdin/stdout."""
+    conn = db.init_db(db_path)
+    logger.info("logging calls to %s", db_path)
+
     upstream_params = StdioServerParameters(
         command=upstream_command[0],
         args=upstream_command[1:],
@@ -105,23 +138,29 @@ async def run_proxy(upstream_command: list[str]) -> None:
 
     logger.info("starting upstream: %s", " ".join(upstream_command))
 
-    # Two nested `async with` blocks: first connect to the upstream server
-    # (this launches it as a subprocess), then start serving the agent. When
-    # the agent disconnects, both blocks exit and the subprocess is stopped.
-    async with Client(upstream_params) as upstream:
-        gate = AgentGate(upstream)
+    # try/finally closes the database however we exit (normal end, Ctrl-C,
+    # or an error). Note that `with conn:` would NOT do this: for sqlite3,
+    # a `with` block only commits or rolls back, it doesn't close.
+    try:
+        # Two nested `async with` blocks: first connect to the upstream server
+        # (this launches it as a subprocess), then start serving the agent. When
+        # the agent disconnects, both blocks exit and the subprocess is stopped.
+        async with Client(upstream_params) as upstream:
+            gate = AgentGate(upstream, conn)
 
-        # The low-level Server lets us supply the tool list ourselves (copied
-        # from upstream), instead of declaring tools as Python functions.
-        server = Server(
-            "agentgate",
-            instructions=upstream.instructions,  # pass along the upstream server's hints for the agent
-            on_list_tools=gate.list_tools,
-            on_call_tool=gate.call_tool,
-        )
-
-        logger.info("ready, serving the agent over stdio")
-        async with stdio_server() as (read_stream, write_stream):
-            await server.run(
-                read_stream, write_stream, server.create_initialization_options()
+            # The low-level Server lets us supply the tool list ourselves (copied
+            # from upstream), instead of declaring tools as Python functions.
+            server = Server(
+                "agentgate",
+                instructions=upstream.instructions,  # pass along the upstream server's hints for the agent
+                on_list_tools=gate.list_tools,
+                on_call_tool=gate.call_tool,
             )
+
+            logger.info("ready, serving the agent over stdio")
+            async with stdio_server() as (read_stream, write_stream):
+                await server.run(
+                    read_stream, write_stream, server.create_initialization_options()
+                )
+    finally:
+        conn.close()
