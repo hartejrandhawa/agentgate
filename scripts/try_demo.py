@@ -3,6 +3,7 @@
 Run from the repo root:
     uv run python scripts/try_demo.py            # talk to the demo server directly
     uv run python scripts/try_demo.py --proxy    # same calls, but through agentgate
+    uv run python scripts/try_demo.py --policy policy.example.yaml   # ...with a policy
 
 It launches the server as a subprocess and talks to it over stdio,
 exactly the way Claude Code does.
@@ -22,18 +23,20 @@ def show(label: str, result) -> None:
     print(f"  {label:<38} [{status}] {text}")
 
 
-async def main(via_proxy: bool) -> None:
+async def main(via_proxy: bool, policy: str | None) -> None:
     # sys.executable is the Python running this script (the project's .venv),
     # so the subprocess sees the same installed packages.
     demo_server_args = ["-m", "agentgate.demo_server", "--workspace", "demo_workspace"]
     if via_proxy:
         # Start agentgate, and tell it to start the demo server behind it.
+        policy_args = ["--policy", policy] if policy else []
         server = StdioServerParameters(
             command=sys.executable,
             args=[
                 "-m",
                 "agentgate.cli",
                 "proxy",
+                *policy_args,
                 "--",
                 sys.executable,
                 *demo_server_args,
@@ -80,6 +83,13 @@ async def main(via_proxy: bool) -> None:
             ),
         )
 
+        show(
+            "pay_invoice 500.00",
+            await client.call_tool(
+                "pay_invoice", {"invoice_id": "INV-4", "amount": 500}
+            ),
+        )
+
         print("\nThese should all fail safely:")
         show(
             "read_file ../pyproject.toml (escape)",
@@ -108,4 +118,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--proxy", action="store_true", help="go through the agentgate proxy"
     )
-    asyncio.run(main(via_proxy=parser.parse_args().proxy))
+    parser.add_argument(
+        "--policy", help="policy file for the proxy (implies --proxy)"
+    )
+    args = parser.parse_args()
+    asyncio.run(main(via_proxy=args.proxy or bool(args.policy), policy=args.policy))
