@@ -6,8 +6,8 @@ To the agent, agentgate *is* the tool server: it offers the upstream
 server's tools under the same names. Every call goes through
 AgentGate.call_tool before it reaches the upstream server, which is the
 spot where later milestones add logging, policy checks, approvals and
-undo snapshots. So far it forwards each call and records it in the SQLite
-call log (see db.py).
+undo snapshots. So far it records each call in the SQLite call log (db.py),
+checks it against the policy (policy.py), and forwards the allowed ones.
 """
 
 import logging
@@ -27,6 +27,7 @@ from mcp.types import (
 )
 
 from agentgate import db
+from agentgate.policy import Policy
 
 # Logs go to stderr. Stdout is reserved for MCP messages to the agent.
 logger = logging.getLogger("agentgate.proxy")
@@ -50,11 +51,13 @@ class AgentGate:
     the policy, ...) and the request handlers need access to all of it.
     """
 
-    def __init__(self, upstream: Client, conn: sqlite3.Connection):
+    def __init__(self, upstream: Client, conn: sqlite3.Connection, policy: Policy):
         # An already-connected MCP client for the real tool server.
         self.upstream = upstream
         # The open call-log database (see db.py).
         self.conn = conn
+        # The rules that decide which calls go through (see policy.py).
+        self.policy = policy
 
     async def list_tools(
         self, ctx: ServerRequestContext, params: PaginatedRequestParams | None
@@ -70,7 +73,7 @@ class AgentGate:
     async def call_tool(
         self, ctx: ServerRequestContext, params: CallToolRequestParams
     ) -> CallToolResult:
-        """Handle one tool call from the agent: log it, forward it upstream, log the result."""
+        """Handle one tool call from the agent: log it, check the policy, then forward it or block it."""
         tool = params.name
         args = params.arguments or {}
 
@@ -78,6 +81,25 @@ class AgentGate:
         # proxy crashes, the log still shows the call arrived ("received").
         call_id = db.insert_call(self.conn, tool, args)
         logger.info("-> #%d %s %s", call_id, tool, args)
+
+        decision = self.policy.decide(tool, args)
+        db.set_decision(self.conn, call_id, decision.action, decision.rule)
+
+        if decision.action != "allow":
+            if decision.action == "deny":
+                message = f"{tool} was blocked by policy ({decision.rule})"
+            else:
+                # require_approval: approvals arrive in milestone 5. Until
+                # then, blocking is the safe choice.
+                message = (
+                    f"{tool} needs human approval ({decision.rule}), "
+                    "and approvals aren't available yet, so it was blocked"
+                )
+            logger.info("x  #%d %s: %s", call_id, tool, message)
+            result = error_result(message)
+            # duration_ms=None: the call never reached the upstream server.
+            self._finish(call_id, "denied", result, None)
+            return result
 
         # perf_counter is a clock meant for measuring durations (it never jumps
         # backwards the way the wall clock can when the system time changes).
@@ -106,7 +128,11 @@ class AgentGate:
         return result
 
     def _finish(
-        self, call_id: int, status: str, result: CallToolResult, duration_ms: float
+        self,
+        call_id: int,
+        status: str,
+        result: CallToolResult,
+        duration_ms: float | None,
     ) -> None:
         """Save how a call ended. (The leading _ marks it as internal to this class.)"""
         db.finish_call(
@@ -121,7 +147,7 @@ class AgentGate:
         )
 
 
-async def run_proxy(upstream_command: list[str], db_path: str) -> None:
+async def run_proxy(upstream_command: list[str], db_path: str, policy: Policy) -> None:
     """Start the upstream server, then serve the agent over our own stdin/stdout."""
     conn = db.init_db(db_path)
     logger.info("logging calls to %s", db_path)
@@ -146,7 +172,7 @@ async def run_proxy(upstream_command: list[str], db_path: str) -> None:
         # (this launches it as a subprocess), then start serving the agent. When
         # the agent disconnects, both blocks exit and the subprocess is stopped.
         async with Client(upstream_params) as upstream:
-            gate = AgentGate(upstream, conn)
+            gate = AgentGate(upstream, conn, policy)
 
             # The low-level Server lets us supply the tool list ourselves (copied
             # from upstream), instead of declaring tools as Python functions.

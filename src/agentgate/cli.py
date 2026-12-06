@@ -1,9 +1,9 @@
 """The `agentgate` command line.
 
-    agentgate proxy [--db FILE] -- <command that starts the real MCP server...>
+    agentgate proxy [--db FILE] [--policy FILE] -- <command that starts the real MCP server...>
 
 Everything after `--` is the upstream server's command, for example:
-    agentgate proxy -- python -m agentgate.demo_server
+    agentgate proxy --policy policy.example.yaml -- python -m agentgate.demo_server
 """
 
 import argparse
@@ -11,7 +11,10 @@ import asyncio
 import logging
 import sys
 
+from agentgate.policy import Policy, PolicyError, load_policy
 from agentgate.proxy import run_proxy
+
+logger = logging.getLogger("agentgate.cli")
 
 
 def main() -> None:
@@ -28,6 +31,10 @@ def main() -> None:
         "--db",
         default="agentgate.db",
         help="SQLite file to log calls to (default: ./agentgate.db)",
+    )
+    proxy_parser.add_argument(
+        "--policy",
+        help="YAML policy file (see policy.example.yaml). Without one, every call is allowed.",
     )
     proxy_parser.add_argument(
         "upstream",
@@ -51,7 +58,22 @@ def main() -> None:
             parser.error(
                 "give the upstream server command after --, e.g. agentgate proxy -- python -m agentgate.demo_server"
             )
-        asyncio.run(run_proxy(upstream, db_path=args.db))
+
+        # Load the policy *before* starting anything, so a broken file stops
+        # us right away with a clear message ("fail fast"), rather than after
+        # the agent has connected and started making calls.
+        if args.policy:
+            try:
+                policy = load_policy(args.policy)
+            except PolicyError as exc:
+                print(f"agentgate: {exc}", file=sys.stderr)
+                sys.exit(2)  # exit code 2 is the usual "bad usage/config"
+            logger.info("policy loaded from %s", args.policy)
+        else:
+            policy = Policy(default="allow")
+            logger.warning("no --policy given: every call is allowed (but still logged)")
+
+        asyncio.run(run_proxy(upstream, db_path=args.db, policy=policy))
 
 
 # Lets `python -m agentgate.cli ...` work too, not just the `agentgate` command.
