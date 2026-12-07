@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agentgate</title>
+<style>
+  :root {
+    --bg: #f6f5f1;
+    --panel: #ffffff;
+    --ink: #1d1d1b;
+    --muted: #6b6a64;
+    --line: #e2e0d8;
+    --wait: #b45309;
+    --wait-bg: #fef3e2;
+    --ok: #166534;
+    --bad: #b91c1c;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161614; --panel: #1f1f1c; --ink: #ecebe6; --muted: #9a998f;
+      --line: #33332e; --wait: #f59e0b; --wait-bg: #2d2412; --ok: #4ade80; --bad: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.45 system-ui, -apple-system, sans-serif;
+  }
+  header {
+    display: flex; align-items: baseline; gap: 1rem;
+    padding: 1.25rem 2rem; border-bottom: 1px solid var(--line);
+  }
+  header h1 { margin: 0; font-size: 1.15rem; letter-spacing: -0.01em; }
+  #conn { color: var(--muted); font-size: 0.85rem; }
+  #conn.down { color: var(--bad); }
+  main { padding: 1.5rem 2rem 3rem; max-width: 1200px; }
+  h2 {
+    font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); margin: 0 0 0.75rem;
+  }
+  section + section { margin-top: 2rem; }
+
+  /* Pending approvals */
+  #pending { display: grid; gap: 0.75rem; }
+  .card {
+    background: var(--wait-bg); border: 1px solid var(--wait); border-radius: 10px;
+    padding: 1rem 1.25rem; display: grid; grid-template-columns: 1fr auto; gap: 0.5rem 1.5rem;
+  }
+  .card .title { font-weight: 600; }
+  .card .title code { font-family: var(--mono); font-size: 1rem; }
+  .card .meta { color: var(--muted); font-size: 0.85rem; }
+  .card pre {
+    grid-column: 1; margin: 0; font: 0.85rem/1.4 var(--mono);
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .card .buttons { grid-column: 2; grid-row: 1 / span 3; display: flex; gap: 0.5rem; align-items: center; }
+  button {
+    font: inherit; font-weight: 600; border-radius: 8px; padding: 0.55rem 1.1rem;
+    border: 1px solid transparent; cursor: pointer;
+  }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .approve { background: var(--ok); color: #fff; }
+  .reject { background: transparent; color: var(--bad); border-color: var(--bad); }
+  .empty { color: var(--muted); }
+  #notice { color: var(--bad); font-size: 0.9rem; margin: 0 0 0.75rem; }
+  #notice:empty { display: none; }
+
+  /* Call log */
+  table {
+    width: 100%; border-collapse: collapse; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+  }
+  th, td { text-align: left; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+  td.num { color: var(--muted); font-variant-numeric: tabular-nums; }
+  td code, td.args { font-family: var(--mono); font-size: 0.82rem; }
+  td.args, td.result { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  td.result, td.rule { color: var(--muted); font-size: 0.85rem; }
+  .status { font-weight: 600; font-size: 0.85rem; }
+  .s-completed { color: var(--ok); }
+  .s-pending { color: var(--wait); }
+  .s-denied, .s-rejected, .s-timed_out, .s-failed, .s-cancelled { color: var(--bad); }
+  .tool-error { color: var(--bad); font-weight: 400; }
+</style>
+</head>
+<body>
+<header>
+  <h1>agentgate</h1>
+  <span id="conn">connecting…</span>
+</header>
+<main>
+  <section>
+    <h2>Waiting for you</h2>
+    <p id="notice"></p>
+    <div id="pending"><p class="empty">Nothing is waiting for approval.</p></div>
+  </section>
+  <section>
+    <h2>Recent calls</h2>
+    <table>
+      <thead>
+        <tr><th>#</th><th>Time</th><th>Tool</th><th>Arguments</th><th>Status</th><th>Rule</th><th>Result</th><th>ms</th></tr>
+      </thead>
+      <tbody id="calls"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+// Safety rule for this page: tool arguments and results come from the AI
+// agent, so they may contain anything, including HTML or <script> tags put
+// there by a prompt injection. So we only ever insert them with
+// `textContent` (always shown as plain text), never with `innerHTML`.
+
+const POLL_MS = 2000;
+// What we drew last time, so we only redraw when something changed.
+let lastCallsJson = "";
+let lastPendingIds = "";
+
+// Build an element: el("td", {className: "num"}, "text or child", ...)
+function el(tag, props = {}, ...children) {
+  // `dataset` (data-* attributes) can't be replaced wholesale, only filled in.
+  const {dataset = {}, ...rest} = props;
+  const node = Object.assign(document.createElement(tag), rest);
+  Object.assign(node.dataset, dataset);
+  for (const child of children) {
+    node.append(child instanceof Node ? child : document.createTextNode(String(child ?? "")));
+  }
+  return node;
+}
+
+function timeOf(ts) {
+  return new Date(ts).toLocaleTimeString();
+}
+
+function secondsSince(ts) {
+  return Math.max(0, Math.round((Date.now() - new Date(ts)) / 1000));
+}
+
+// The text a tool sent back, e.g. "Paid 42.50 for invoice INV-1".
+function resultText(call) {
+  if (!call.result || !call.result.content) return "";
+  return call.result.content.filter(c => c.type === "text").map(c => c.text).join(" ");
+}
+
+async function decide(id, action, card) {
+  for (const b of card.querySelectorAll("button")) b.disabled = true;
+  const response = await fetch(`/api/calls/${id}/${action}`, {
+    method: "POST",
+    headers: {"X-Agentgate": "1"},  // proves the click came from this page (see app.py)
+  });
+  if (!response.ok) {
+    // Most likely 409: the call timed out just before the click.
+    const body = await response.json().catch(() => ({}));
+    showNotice(body.detail || `Error ${response.status}`);
+  }
+  refresh();
+}
+
+function showNotice(text) {
+  const notice = document.getElementById("notice");
+  notice.textContent = text;
+  setTimeout(() => { if (notice.textContent === text) notice.textContent = ""; }, 8000);
+}
+
+function pendingCard(call) {
+  const card = el("div", {className: "card"});
+  card.append(
+    el("div", {className: "title"}, "#" + call.id + " ", el("code", {}, call.tool)),
+    el("div", {className: "meta"}, `${call.rule} · waiting `,
+       el("span", {className: "waited", dataset: {ts: call.ts}}, secondsSince(call.ts)), " s"),
+    el("pre", {}, JSON.stringify(call.args, null, 2)),
+  );
+  const approve = el("button", {className: "approve"}, "Approve");
+  const reject = el("button", {className: "reject"}, "Reject");
+  approve.onclick = () => decide(call.id, "approve", card);
+  reject.onclick = () => decide(call.id, "reject", card);
+  card.append(el("div", {className: "buttons"}, approve, reject));
+  return card;
+}
+
+function callRow(call) {
+  const status = el("span", {className: "status s-" + call.status}, call.status.replace("_", " "));
+  if (call.is_error && call.status === "completed") {
+    status.append(el("span", {className: "tool-error"}, " · tool error"));
+  }
+  const args = JSON.stringify(call.args);
+  const result = resultText(call);
+  return el("tr", {},
+    el("td", {className: "num"}, call.id),
+    el("td", {className: "num"}, timeOf(call.ts)),
+    el("td", {}, el("code", {}, call.tool)),
+    el("td", {className: "args", title: args}, args),
+    el("td", {}, status),
+    el("td", {className: "rule"}, call.rule ?? ""),
+    el("td", {className: "result", title: result}, result),
+    el("td", {className: "num"}, call.duration_ms == null ? "" : Math.round(call.duration_ms)),
+  );
+}
+
+async function refresh() {
+  const conn = document.getElementById("conn");
+  let calls;
+  try {
+    const response = await fetch("/api/calls?limit=100");
+    calls = await response.json();
+    conn.textContent = "live · updated " + new Date().toLocaleTimeString();
+    conn.className = "";
+  } catch {
+    conn.textContent = "can't reach the dashboard server";
+    conn.className = "down";
+    return;
+  }
+
+  // Redraw the cards only when the set of waiting calls changes. Redrawing
+  // every 2 s would replace the buttons, and a click that starts on the old
+  // button and ends on the new one would be lost.
+  const pending = calls.filter(c => c.status === "pending").reverse();  // oldest first
+  const pendingIds = pending.map(c => c.id).join(",");
+  if (pendingIds !== lastPendingIds) {
+    lastPendingIds = pendingIds;
+    document.getElementById("pending").replaceChildren(
+      ...(pending.length
+        ? pending.map(pendingCard)
+        : [el("p", {className: "empty"}, "Nothing is waiting for approval.")])
+    );
+  } else {
+    // Same cards: just tick the "waiting N s" counters.
+    for (const span of document.querySelectorAll(".waited")) {
+      span.textContent = secondsSince(span.dataset.ts);
+    }
+  }
+
+  const callsJson = JSON.stringify(calls);
+  if (callsJson !== lastCallsJson) {
+    lastCallsJson = callsJson;
+    document.getElementById("calls").replaceChildren(...calls.map(callRow));
+  }
+}
+
+refresh();
+setInterval(refresh, POLL_MS);
+</script>
+</body>
+</html>

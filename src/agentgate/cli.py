@@ -1,9 +1,13 @@
 """The `agentgate` command line.
 
     agentgate proxy [--db FILE] [--policy FILE] -- <command that starts the real MCP server...>
+    agentgate dashboard [--db FILE] [--port N]
 
 Everything after `--` is the upstream server's command, for example:
     agentgate proxy --policy policy.example.yaml -- python -m agentgate.demo_server
+
+The proxy and the dashboard should be given the same --db file: it's how
+they talk to each other.
 """
 
 import argparse
@@ -21,7 +25,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         prog="agentgate", description="Guardrail proxy for MCP tool servers"
     )
-    # Subcommands, like `git commit` / `git push`. Later milestones add `dashboard`.
+    # Subcommands, like `git commit` / `git push`.
     subcommands = parser.add_subparsers(dest="command", required=True)
 
     proxy_parser = subcommands.add_parser(
@@ -40,6 +44,18 @@ def main() -> None:
         "upstream",
         nargs=argparse.REMAINDER,  # take every remaining word, flags included
         help="command that starts the upstream MCP server (put it after --)",
+    )
+
+    dashboard_parser = subcommands.add_parser(
+        "dashboard", help="run the web dashboard for approving calls"
+    )
+    dashboard_parser.add_argument(
+        "--db",
+        default="agentgate.db",
+        help="the proxy's SQLite file (default: ./agentgate.db)",
+    )
+    dashboard_parser.add_argument(
+        "--port", type=int, default=8765, help="port to listen on (default: 8765)"
     )
 
     args = parser.parse_args()
@@ -74,6 +90,19 @@ def main() -> None:
             logger.warning("no --policy given: every call is allowed (but still logged)")
 
         asyncio.run(run_proxy(upstream, db_path=args.db, policy=policy))
+
+    elif args.command == "dashboard":
+        # Imported here, not at the top, so `agentgate proxy` doesn't spend
+        # time loading the web framework it never uses. The agent waits for
+        # the proxy to start, so its startup time matters.
+        import uvicorn
+
+        from agentgate.dashboard.app import create_app
+
+        # Always 127.0.0.1 (this machine only), with no option to change it:
+        # anyone who can reach the dashboard can approve payments.
+        print(f"agentgate dashboard: http://127.0.0.1:{args.port}  (db: {args.db})", file=sys.stderr)
+        uvicorn.run(create_app(args.db), host="127.0.0.1", port=args.port, log_level="warning")
 
 
 # Lets `python -m agentgate.cli ...` work too, not just the `agentgate` command.
