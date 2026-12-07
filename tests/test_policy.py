@@ -204,6 +204,17 @@ def test_bad_policies_are_rejected(bad, tmp_path):
         load_policy(path)
 
 
+def test_undo_needs_a_workspace():
+    undo_tool = {"action": "allow", "undo": {"type": "file", "path_arg": "path"}}
+    with pytest.raises(ValueError, match="need a top-level `workspace:`"):
+        Policy.model_validate({"default": "allow", "tools": {"write_file": undo_tool}})
+
+    policy = Policy.model_validate(
+        {"default": "allow", "workspace": "demo_workspace", "tools": {"write_file": undo_tool}}
+    )
+    assert policy.workspace == "demo_workspace"
+
+
 def test_error_message_points_at_the_problem(tmp_path):
     path = tmp_path / "policy.yaml"
     path.write_text("default: allow\ntools:\n  send_email: { action: dney }\n")
@@ -246,3 +257,4 @@ def test_example_policy_loads_and_behaves_as_documented():
     assert policy.decide("delete_file", {"path": "a.txt"}).action == "require_approval"
     assert policy.decide("read_file", {"path": "a.txt"}).action == "allow"
     assert policy.tools["write_file"].undo is not None
+    assert policy.workspace == "demo_workspace"

@@ -9,12 +9,16 @@ default: allow
 # first. (In Claude Code that's the MCP_TOOL_TIMEOUT env var, in milliseconds.)
 approval_timeout_seconds: 120
 
+# The folder the demo server's file paths are relative to (its --workspace).
+# agentgate needs it to snapshot files for undo.
+workspace: demo_workspace
+
 tools:
   read_file:   { action: allow }
   list_files:  { action: allow }
 
-  # `undo` tells agentgate to snapshot the file first, so the call can be
-  # undone from the dashboard (milestone 6).
+  # `undo` tells agentgate to save a copy of the file (the argument named by
+  # path_arg) before the call runs, so it can be undone from the dashboard.
   write_file:  { action: allow,            undo: { type: file, path_arg: path } }
   delete_file: { action: require_approval, undo: { type: file, path_arg: path } }
 
