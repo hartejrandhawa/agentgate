@@ -4,8 +4,9 @@
 # What to do with tools that aren't listed under `tools:`.
 default: allow
 
-# How long a call waits for approval in the dashboard before it's rejected.
-# (Approvals arrive in milestone 5; until then require_approval blocks the call.)
+# How long a call waits for approval in the dashboard before it's blocked.
+# Keep this shorter than the agent's own tool timeout, or the agent gives up
+# first. (In Claude Code that's the MCP_TOOL_TIMEOUT env var, in milliseconds.)
 approval_timeout_seconds: 120
 
 tools:
