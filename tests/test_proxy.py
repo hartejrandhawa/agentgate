@@ -1,4 +1,4 @@
-"""End-to-end tests for the proxy: the call log, the policy and approvals.
+"""End-to-end tests for the proxy: the call log, the policy, approvals and undo.
 
 No subprocesses here: the MCP Client can connect to a server object
 in-process, so the "upstream" is the demo server running inside the test.
@@ -12,7 +12,7 @@ import pytest
 from mcp import Client
 from mcp.types import CallToolRequestParams
 
-from agentgate import approvals, db
+from agentgate import approvals, db, snapshots
 from agentgate.demo_server import create_server
 from agentgate.policy import Policy
 from agentgate.proxy import AgentGate
@@ -242,3 +242,62 @@ async def decide_when_pending(conn, decision: str) -> None:
     """Play the human at the dashboard: wait for a pending call, then decide."""
     call_id = await wait_until_pending(conn)
     assert db.resolve_pending(conn, call_id, decision)
+
+
+class TestUndo:
+    """Calls to tools with `undo:` save a copy that can be restored later."""
+
+    @pytest.fixture
+    def policy(self, tmp_path):
+        # Same folder the `gate` fixture gives the demo server as its workspace.
+        return Policy.model_validate(
+            {
+                "default": "allow",
+                "workspace": str(tmp_path / "workspace"),
+                "tools": {
+                    "write_file": {
+                        "action": "allow",
+                        "undo": {"type": "file", "path_arg": "path"},
+                    },
+                    "delete_file": {
+                        "action": "allow",
+                        "undo": {"type": "file", "path_arg": "path"},
+                    },
+                },
+            }
+        )
+
+    async def test_overwrite_then_undo(self, gate, conn, tmp_path):
+        notes = tmp_path / "workspace" / "notes.txt"
+        await call(gate, "write_file", {"path": "notes.txt", "content": "first"})
+        await call(gate, "write_file", {"path": "notes.txt", "content": "second"})
+        assert notes.read_text() == "second"
+
+        second_id = db.recent_calls(conn)[0]["id"]
+        snapshots.restore_snapshot(conn, second_id)
+        assert notes.read_text() == "first"
+
+    async def test_delete_then_undo(self, gate, conn, tmp_path):
+        notes = tmp_path / "workspace" / "notes.txt"
+        await call(gate, "write_file", {"path": "notes.txt", "content": "keep me"})
+        await call(gate, "delete_file", {"path": "notes.txt"})
+        assert not notes.exists()
+
+        delete_id = db.recent_calls(conn)[0]["id"]
+        snapshots.restore_snapshot(conn, delete_id)
+        assert notes.read_text() == "keep me"
+
+    async def test_tool_error_leaves_nothing_to_undo(self, gate, conn):
+        # The demo server refuses this path, so nothing changed.
+        result = await call(gate, "write_file", {"path": "../escape.txt", "content": "x"})
+        assert result.is_error
+
+        call_id = db.recent_calls(conn)[0]["id"]
+        with pytest.raises(snapshots.UndoError):
+            snapshots.restore_snapshot(conn, call_id)
+
+    async def test_tools_without_undo_get_no_snapshot(self, gate, conn):
+        await call(gate, "send_email", {"to": "a@b.c", "subject": "s", "body": "b"})
+
+        call_id = db.recent_calls(conn)[0]["id"]
+        assert db.get_snapshot(conn, call_id) is None
