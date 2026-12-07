@@ -1,0 +1,159 @@
+"""The dashboard: a small web app over the same SQLite file the proxy writes.
+
+    GET  /                          the page (index.html)
+    GET  /api/calls                 recent calls, newest first, as JSON
+    POST /api/calls/{id}/approve    let a pending call go ahead
+    POST /api/calls/{id}/reject     block a pending call
+
+It's a separate process from the proxy. The agent starts and stops the
+proxy whenever it likes, but the dashboard stays up, and one dashboard can
+watch several proxies that share a database file.
+
+Run it with:  agentgate dashboard --db agentgate.db
+"""
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from agentgate import db
+
+INDEX_HTML = Path(__file__).parent / "index.html"
+
+LOCAL_HOSTS = ["127.0.0.1", "localhost"]
+
+
+# --- dependencies -------------------------------------------------------------
+# A FastAPI *dependency* is a function FastAPI calls for you before an
+# endpoint runs; its result is passed in as an argument.
+
+
+def get_conn(request: Request) -> Iterator[sqlite3.Connection]:
+    """Each request gets its own database connection, closed afterwards.
+
+    FastAPI runs plain `def` endpoints on a pool of threads, and a sqlite3
+    connection belongs to the thread that opened it. One connection per
+    request avoids sharing one across threads, and opening a SQLite file is
+    cheap. The code after `yield` runs once the response has been sent.
+    """
+    conn = db.init_db(request.app.state.db_path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+# `Annotated[type, Depends(...)]` tells FastAPI how to fill in a parameter.
+# Naming it once keeps the endpoint signatures short.
+Conn = Annotated[sqlite3.Connection, Depends(get_conn)]
+
+
+def require_dashboard_header(
+    x_agentgate: Annotated[str | None, Header()] = None,
+) -> None:
+    """Refuse button clicks that didn't come from our own page.
+
+    Any website you visit could make your browser send a plain POST to
+    http://127.0.0.1:8765/api/calls/5/approve (this is called CSRF,
+    cross-site request forgery). But a browser only lets another site add a
+    custom header like X-Agentgate if our server agrees first (a "CORS
+    preflight"), and ours never does. So only our own page can send it.
+    (FastAPI turns the parameter name x_agentgate into the header X-Agentgate.)
+    """
+    if x_agentgate != "1":
+        raise HTTPException(403, "missing X-Agentgate header")
+
+
+# --- routes -------------------------------------------------------------------
+# A router collects routes; create_app attaches it to an app.
+
+router = APIRouter()
+
+
+@router.get("/")
+def index() -> FileResponse:
+    return FileResponse(INDEX_HTML)
+
+
+@router.get("/api/calls")
+def list_calls(
+    conn: Conn,
+    # Query(ge=1, le=500): ?limit= must be from 1 to 500; FastAPI checks it.
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> list[dict[str, Any]]:
+    return [row_to_dict(row) for row in db.recent_calls(conn, limit)]
+
+
+# `{call_id}` in the path becomes the function's `call_id` argument, and the
+# `int` type hint makes FastAPI reject /api/calls/abc with an error (422).
+@router.post(
+    "/api/calls/{call_id}/approve", dependencies=[Depends(require_dashboard_header)]
+)
+def approve(call_id: int, conn: Conn) -> dict[str, Any]:
+    return resolve(conn, call_id, "approved")
+
+
+@router.post(
+    "/api/calls/{call_id}/reject", dependencies=[Depends(require_dashboard_header)]
+)
+def reject(call_id: int, conn: Conn) -> dict[str, Any]:
+    return resolve(conn, call_id, "rejected")
+
+
+def resolve(conn: sqlite3.Connection, call_id: int, new_status: str) -> dict[str, Any]:
+    """Approve or reject a call, if it's still waiting."""
+    if db.resolve_pending(conn, call_id, new_status):
+        row = db.get_call(conn, call_id)
+        assert row is not None  # we just updated it
+        return row_to_dict(row)
+
+    # resolve_pending refused. Work out why, for a useful error.
+    row = db.get_call(conn, call_id)
+    if row is None:
+        raise HTTPException(404, f"no call #{call_id}")
+    # 409 Conflict: the request was fine, but the call has moved on
+    # (e.g. it timed out a moment before the click).
+    raise HTTPException(
+        409, f"call #{call_id} is no longer pending (it is {row['status']})"
+    )
+
+
+def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """A database row as JSON-friendly data, with the JSON columns decoded."""
+    data = dict(row)
+    data["args"] = json.loads(data.pop("args_json"))
+    result_json = data.pop("result_json")
+    data["result"] = json.loads(result_json) if result_json else None
+    data["is_error"] = None if data["is_error"] is None else bool(data["is_error"])
+    return data
+
+
+# --- the app ------------------------------------------------------------------
+
+
+def create_app(db_path: str | Path, allowed_hosts: list[str] = LOCAL_HOSTS) -> FastAPI:
+    """Build the web app for one database file.
+
+    A function that builds the app (instead of one global `app`) lets tests
+    make a fresh app pointed at a temporary database.
+    """
+    app = FastAPI(title="agentgate dashboard")
+    # app.state is a place to keep our own settings where dependencies
+    # (like get_conn above) can reach them through request.app.
+    app.state.db_path = db_path
+    app.include_router(router)
+
+    # Only answer requests addressed to this machine by name. This blocks
+    # "DNS rebinding": a malicious website pointing its own domain name at
+    # 127.0.0.1 so the browser treats our dashboard as part of that site.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
+
+    # Create the table now if the proxy hasn't run yet, so the page works anyway.
+    db.init_db(db_path).close()
+    return app
