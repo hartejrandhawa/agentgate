@@ -4,6 +4,7 @@
     GET  /api/calls                 recent calls, newest first, as JSON
     POST /api/calls/{id}/approve    let a pending call go ahead
     POST /api/calls/{id}/reject     block a pending call
+    POST /api/calls/{id}/undo       put back the file a call changed
 
 It's a separate process from the proxy. The agent starts and stops the
 proxy whenever it likes, but the dashboard stays up, and one dashboard can
@@ -22,7 +23,7 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, R
 from fastapi.responses import FileResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from agentgate import db
+from agentgate import db, snapshots
 
 INDEX_HTML = Path(__file__).parent / "index.html"
 
@@ -87,7 +88,15 @@ def list_calls(
     # Query(ge=1, le=500): ?limit= must be from 1 to 500; FastAPI checks it.
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> list[dict[str, Any]]:
-    return [row_to_dict(row) for row in db.recent_calls(conn, limit)]
+    rows = db.recent_calls(conn, limit)
+    # One query for all the snapshots, rather than one query per call.
+    snaps = db.snapshots_for(conn, [row["id"] for row in rows])
+    calls = []
+    for row in rows:
+        call = row_to_dict(row)
+        call["undo"] = undo_info(row, snaps.get(row["id"]))
+        calls.append(call)
+    return calls
 
 
 # `{call_id}` in the path becomes the function's `call_id` argument, and the
@@ -104,6 +113,36 @@ def approve(call_id: int, conn: Conn) -> dict[str, Any]:
 )
 def reject(call_id: int, conn: Conn) -> dict[str, Any]:
     return resolve(conn, call_id, "rejected")
+
+
+@router.post("/api/calls/{call_id}/undo", dependencies=[Depends(require_dashboard_header)])
+def undo(call_id: int, conn: Conn) -> dict[str, str]:
+    try:
+        return {"message": snapshots.restore_snapshot(conn, call_id)}
+    except snapshots.NothingToUndo as exc:
+        raise HTTPException(404, str(exc)) from None
+    except snapshots.CannotUndo as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+def undo_info(call: sqlite3.Row, snap: sqlite3.Row | None) -> dict[str, str | None]:
+    """Whether the page should offer Undo for a call, and if not, why not.
+
+    state is one of:
+      available    show an Undo button
+      undone       already undone
+      unavailable  there is a snapshot, but it can't be used (reason says why)
+      none         no snapshot: this tool isn't reversible
+    """
+    if snap is None:
+        return {"state": "none", "reason": None}
+    if snap["restored_at"]:
+        return {"state": "undone", "reason": None}
+    if snap["skipped"]:
+        return {"state": "unavailable", "reason": snap["skipped"]}
+    if call["status"] == "completed" and not call["is_error"] and snap["after_existed"] is not None:
+        return {"state": "available", "reason": None}
+    return {"state": "unavailable", "reason": "the call didn't complete, so nothing changed"}
 
 
 def resolve(conn: sqlite3.Connection, call_id: int, new_status: str) -> dict[str, Any]:

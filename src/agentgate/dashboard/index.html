@@ -64,8 +64,20 @@
   .approve { background: var(--ok); color: #fff; }
   .reject { background: transparent; color: var(--bad); border-color: var(--bad); }
   .empty { color: var(--muted); }
-  #notice { color: var(--bad); font-size: 0.9rem; margin: 0 0 0.75rem; }
+  /* A message that pops up bottom-right after a click (red, or green if .ok). */
+  #notice {
+    position: fixed; right: 1.5rem; bottom: 1.5rem; max-width: 28rem; margin: 0;
+    padding: 0.75rem 1rem; border-radius: 8px; font-size: 0.9rem;
+    background: var(--panel); color: var(--bad); border: 1px solid var(--bad);
+  }
+  #notice.ok { color: var(--ok); border-color: var(--ok); }
   #notice:empty { display: none; }
+  .undo-btn {
+    font-size: 0.8rem; padding: 0.25rem 0.7rem; background: transparent;
+    color: var(--ink); border-color: var(--line);
+  }
+  .undo-btn.confirm { color: var(--bad); border-color: var(--bad); }
+  .undo-note { color: var(--muted); font-size: 0.85rem; }
 
   /* Call log */
   table {
@@ -94,19 +106,19 @@
 <main>
   <section>
     <h2>Waiting for you</h2>
-    <p id="notice"></p>
     <div id="pending"><p class="empty">Nothing is waiting for approval.</p></div>
   </section>
   <section>
     <h2>Recent calls</h2>
     <table>
       <thead>
-        <tr><th>#</th><th>Time</th><th>Tool</th><th>Arguments</th><th>Status</th><th>Rule</th><th>Result</th><th>ms</th></tr>
+        <tr><th>#</th><th>Time</th><th>Tool</th><th>Arguments</th><th>Status</th><th>Rule</th><th>Result</th><th>ms</th><th>Undo</th></tr>
       </thead>
       <tbody id="calls"></tbody>
     </table>
   </section>
 </main>
+<p id="notice"></p>
 
 <script>
 // Safety rule for this page: tool arguments and results come from the AI
@@ -159,10 +171,60 @@ async function decide(id, action, card) {
   refresh();
 }
 
-function showNotice(text) {
+function showNotice(text, ok = false) {
   const notice = document.getElementById("notice");
   notice.textContent = text;
+  notice.className = ok ? "ok" : "";
   setTimeout(() => { if (notice.textContent === text) notice.textContent = ""; }, 8000);
+}
+
+// Undo changes files, so it takes two clicks: "Undo", then "Sure?" within
+// 4 seconds. (A browser confirm() pop-up would also work, but it freezes
+// the page, including the 2-second refresh.)
+function undoCell(call) {
+  const undo = call.undo;
+  if (undo.state === "available") {
+    const button = el("button", {className: "undo-btn"}, "Undo");
+    let timer;
+    const reset = () => {
+      clearTimeout(timer);
+      button.disabled = false;
+      button.classList.remove("confirm");
+      button.textContent = "Undo";
+    };
+    button.onclick = async () => {
+      if (!button.classList.contains("confirm")) {
+        button.classList.add("confirm");
+        button.textContent = "Sure?";
+        timer = setTimeout(reset, 4000);
+        return;
+      }
+      clearTimeout(timer);
+      button.disabled = true;
+      const response = await fetch(`/api/calls/${call.id}/undo`, {
+        method: "POST",
+        headers: {"X-Agentgate": "1"},
+      });
+      const body = await response.json().catch(() => ({}));
+      if (response.ok) {
+        showNotice("Undone: " + body.message, true);
+      } else {
+        showNotice(body.detail || `Error ${response.status}`);
+        // Refused (e.g. the file changed since). The table won't redraw,
+        // because nothing in the data changed, so put the button back.
+        reset();
+      }
+      refresh();
+    };
+    return button;
+  }
+  if (undo.state === "undone") return el("span", {className: "undo-note"}, "undone");
+  if (undo.state === "unavailable") {
+    return el("span", {className: "undo-note", title: undo.reason}, "can't undo ⓘ");
+  }
+  // "none": agentgate saved nothing for this call, e.g. send_email.
+  // Saying so is more honest than offering a button that can't really work.
+  return el("span", {className: "undo-note", title: "Not reversible: agentgate saves no undo copy for this tool"}, "—");
 }
 
 function pendingCard(call) {
@@ -197,6 +259,7 @@ function callRow(call) {
     el("td", {className: "rule"}, call.rule ?? ""),
     el("td", {className: "result", title: result}, result),
     el("td", {className: "num"}, call.duration_ms == null ? "" : Math.round(call.duration_ms)),
+    el("td", {}, undoCell(call)),
   );
 }
 
