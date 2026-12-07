@@ -43,6 +43,24 @@ CREATE TABLE IF NOT EXISTS calls (
 )
 """
 
+# One row per call that changed a file under an `undo:` policy: what the file
+# looked like before the call, so it can be put back (see snapshots.py).
+SNAPSHOTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS snapshots (
+    call_id       INTEGER PRIMARY KEY REFERENCES calls(id),
+    kind          TEXT    NOT NULL,  -- what was saved; only "file" so far
+    root          TEXT    NOT NULL,  -- the workspace folder (absolute)
+    path          TEXT    NOT NULL,  -- the file (absolute, inside root)
+    existed       INTEGER,           -- 1 if the file existed before the call
+    content       BLOB,              -- its bytes before the call
+    skipped       TEXT,              -- why no copy was saved (e.g. too big), else NULL
+    after_existed INTEGER,           -- did the file exist right after the call?
+    after_sha256  TEXT,              -- fingerprint of its bytes right after the call
+    taken_at      TEXT    NOT NULL,
+    restored_at   TEXT               -- set once the call has been undone
+)
+"""
+
 
 def init_db(path: str | Path) -> sqlite3.Connection:
     """Open (or create) the database file and make sure the table exists."""
@@ -61,6 +79,7 @@ def init_db(path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
 
     conn.execute(SCHEMA)
+    conn.execute(SNAPSHOTS_SCHEMA)
     return conn
 
 
@@ -157,3 +176,74 @@ def recent_calls(conn: sqlite3.Connection, limit: int = 50) -> list[sqlite3.Row]
     return conn.execute(
         "SELECT * FROM calls ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
+
+
+# --- snapshots (used by snapshots.py) -----------------------------------------
+
+
+def insert_snapshot(
+    conn: sqlite3.Connection,
+    call_id: int,
+    *,
+    root: str,
+    path: str,
+    existed: bool | None,
+    content: bytes | None,
+    skipped: str | None,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO snapshots (call_id, kind, root, path, existed, content, skipped, taken_at)
+        VALUES (?, 'file', ?, ?, ?, ?, ?, ?)
+        """,
+        # sqlite3 stores Python `bytes` as a BLOB (raw bytes) and `None` as NULL.
+        (call_id, root, path, existed, content, skipped, now_iso()),
+    )
+
+
+def set_snapshot_after(
+    conn: sqlite3.Connection, call_id: int, after_existed: bool, after_sha256: str | None
+) -> None:
+    conn.execute(
+        "UPDATE snapshots SET after_existed = ?, after_sha256 = ? WHERE call_id = ?",
+        (after_existed, after_sha256, call_id),
+    )
+
+
+def get_snapshot(conn: sqlite3.Connection, call_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM snapshots WHERE call_id = ?", (call_id,)).fetchone()
+
+
+def claim_restore(conn: sqlite3.Connection, call_id: int) -> bool:
+    """Mark a snapshot as restored, unless it already is. True if we got it.
+
+    Same idea as resolve_pending: one conditional UPDATE, so two Undo clicks
+    arriving together can't both restore.
+    """
+    cursor = conn.execute(
+        "UPDATE snapshots SET restored_at = ? WHERE call_id = ? AND restored_at IS NULL",
+        (now_iso(), call_id),
+    )
+    return cursor.rowcount == 1
+
+
+def unclaim_restore(conn: sqlite3.Connection, call_id: int) -> None:
+    """Undo claim_restore, when restoring the file failed after all."""
+    conn.execute("UPDATE snapshots SET restored_at = NULL WHERE call_id = ?", (call_id,))
+
+
+def snapshots_for(conn: sqlite3.Connection, call_ids: list[int]) -> dict[int, sqlite3.Row]:
+    """Snapshots for many calls at once, keyed by call id (without the file bytes)."""
+    if not call_ids:
+        return {}
+    # One "?" per id, e.g. "?, ?, ?". The ids still travel as parameters;
+    # only the number of placeholders is built into the SQL text.
+    placeholders = ", ".join("?" for _ in call_ids)
+    rows = conn.execute(
+        f"""
+        SELECT call_id, path, existed, skipped, after_existed, restored_at
+        FROM snapshots WHERE call_id IN ({placeholders})
+        """,
+        call_ids,
+    ).fetchall()
+    return {row["call_id"]: row for row in rows}

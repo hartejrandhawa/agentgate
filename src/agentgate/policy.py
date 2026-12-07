@@ -75,10 +75,10 @@ class Rule(StrictModel):
 
 
 class UndoConfig(StrictModel):
-    """How to snapshot state before a call so it can be undone. Used from M6."""
+    """How to snapshot state before a call so it can be undone (see snapshots.py)."""
 
     type: Literal["file"]
-    path_arg: str  # which argument holds the file path
+    path_arg: str  # which argument holds the file path, relative to `workspace`
 
 
 class ToolPolicy(StrictModel):
@@ -91,9 +91,24 @@ class Policy(StrictModel):
     # `default` has no default value on purpose: for a safety setting, the
     # file should say what it wants rather than rely on a hidden choice.
     default: Action
-    # Field(gt=0): must be greater than zero. Used from M5.
+    # Field(gt=0): must be greater than zero.
     approval_timeout_seconds: float = Field(default=120, gt=0)
+    # The folder that file paths in tool arguments are relative to: the
+    # upstream server's workspace. Needed for `undo`. A relative path here is
+    # taken from the folder agentgate runs in, which is also where the
+    # upstream server starts, so `demo_workspace` means the same folder to both.
+    workspace: str | None = None
     tools: dict[str, ToolPolicy] = {}
+
+    @model_validator(mode="after")
+    def check_undo_has_workspace(self) -> "Policy":
+        uses_undo = [name for name, tool in self.tools.items() if tool.undo]
+        if uses_undo and self.workspace is None:
+            raise ValueError(
+                f"tools with undo ({', '.join(uses_undo)}) need a top-level "
+                "`workspace:` saying which folder their paths are in"
+            )
+        return self
 
     def decide(self, tool: str, args: dict[str, Any]) -> "Decision":
         """Decide what to do with one call. Returns the action and why."""
