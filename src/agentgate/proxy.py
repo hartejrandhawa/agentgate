@@ -8,13 +8,15 @@ AgentGate.call_tool before it reaches the upstream server, which is the
 spot where later milestones add logging, policy checks, approvals and
 undo snapshots. So far it records each call in the SQLite call log (db.py),
 checks it against the policy (policy.py), waits for a human when the policy
-asks for approval (approvals.py), and forwards the calls that may go ahead.
+asks for approval (approvals.py), saves an undo copy of files that are about
+to change (snapshots.py), and forwards the calls that may go ahead.
 """
 
 import logging
 import os
 import sqlite3
 import time
+from pathlib import Path
 
 from mcp import Client, MCPError, StdioServerParameters
 from mcp.server import Server, ServerRequestContext
@@ -27,7 +29,7 @@ from mcp.types import (
     TextContent,
 )
 
-from agentgate import approvals, db
+from agentgate import approvals, db, snapshots
 from agentgate.policy import Policy
 
 # Logs go to stderr. Stdout is reserved for MCP messages to the agent.
@@ -59,6 +61,8 @@ class AgentGate:
         self.conn = conn
         # The rules that decide which calls go through (see policy.py).
         self.policy = policy
+        # The folder file paths are relative to, made absolute once here.
+        self.workspace = Path(policy.workspace).resolve() if policy.workspace else None
 
     async def list_tools(
         self, ctx: ServerRequestContext, params: PaginatedRequestParams | None
@@ -116,6 +120,13 @@ class AgentGate:
             logger.info("✓  #%d %s approved", call_id, tool)
             # Approved: fall through and forward it like an allowed call.
 
+        # Save a copy of the file this call may change, *after* any approval
+        # (so the copy is as fresh as possible) and just before forwarding.
+        tool_policy = self.policy.tools.get(tool)
+        undo = tool_policy.undo if tool_policy else None
+        if undo and self.workspace:
+            snapshots.take_snapshot(self.conn, call_id, self.workspace, undo.path_arg, args)
+
         # perf_counter is a clock meant for measuring durations (it never jumps
         # backwards the way the wall clock can when the system time changes).
         start = time.perf_counter()
@@ -132,6 +143,10 @@ class AgentGate:
             return result
 
         duration_ms = (time.perf_counter() - start) * 1000
+        if undo and not result.is_error:
+            # Before marking the call completed, so the dashboard never offers
+            # Undo for a call whose "after" fingerprint isn't saved yet.
+            snapshots.record_after(self.conn, call_id)
         self._finish(call_id, "completed", result, duration_ms)
         logger.info(
             "<- #%d %s %s in %.0f ms",
