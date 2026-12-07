@@ -110,3 +110,32 @@ def test_recent_calls_is_newest_first_and_limited(conn):
 
     rows = db.recent_calls(conn, limit=2)
     assert [row["tool"] for row in rows] == ["third", "second"]
+
+
+def test_mark_pending_and_resolve(conn):
+    call_id = db.insert_call(conn, "pay_invoice", {"amount": 500})
+    db.mark_pending(conn, call_id)
+    assert db.get_call(conn, call_id)["status"] == "pending"
+
+    assert db.resolve_pending(conn, call_id, "approved") is True
+    assert db.get_call(conn, call_id)["status"] == "approved"
+
+
+def test_resolve_pending_only_works_once(conn):
+    # The second attempt (say, a timeout racing a click) must not win.
+    call_id = db.insert_call(conn, "pay_invoice", {"amount": 500})
+    db.mark_pending(conn, call_id)
+
+    assert db.resolve_pending(conn, call_id, "approved") is True
+    assert db.resolve_pending(conn, call_id, "timed_out") is False
+    assert db.get_call(conn, call_id)["status"] == "approved"
+
+
+def test_resolve_pending_ignores_calls_that_are_not_pending(conn):
+    call_id = db.insert_call(conn, "list_files", {})  # status "received"
+    assert db.resolve_pending(conn, call_id, "approved") is False
+    assert db.resolve_pending(conn, 9999, "approved") is False  # no such call
+
+
+def test_get_call_returns_none_for_unknown_id(conn):
+    assert db.get_call(conn, 9999) is None

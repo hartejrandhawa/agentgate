@@ -1,8 +1,8 @@
 """The call log: one SQLite row per tool call that passes through agentgate.
 
 SQLite is a whole database in a single file, built into Python (`sqlite3`),
-so there is no server to install or run. Later milestones read this same
-file from the dashboard, while the proxy keeps writing to it.
+so there is no server to install or run. The dashboard (a separate process)
+reads and updates this same file while the proxy writes to it.
 
 A call's life in the table:
     insert_call()  -> status "received"   (written *before* forwarding, so a
@@ -11,7 +11,14 @@ A call's life in the table:
                                            whether the tool itself failed)
                    or status "failed"     (upstream never answered properly)
                    or status "denied"     (the policy blocked it; never forwarded)
-Later milestones add "pending", "approved", "rejected", "timed_out".
+
+Calls that need approval take a detour first:
+    mark_pending()     -> "pending"     (waiting for a human in the dashboard)
+    resolve_pending()  -> "approved"    (then forwarded, ending as "completed"
+                                         or "failed" like any other call)
+                       or "rejected"    (a human said no)
+                       or "timed_out"   (nobody decided in time)
+                       or "cancelled"   (the agent gave up waiting)
 """
 
 import json
@@ -91,6 +98,37 @@ def set_decision(
         "UPDATE calls SET decision = ?, rule = ? WHERE id = ?",
         (decision, rule, call_id),
     )
+
+
+def mark_pending(conn: sqlite3.Connection, call_id: int) -> None:
+    """Mark a call as waiting for a human decision."""
+    conn.execute("UPDATE calls SET status = 'pending' WHERE id = ?", (call_id,))
+
+
+def resolve_pending(conn: sqlite3.Connection, call_id: int, new_status: str) -> bool:
+    """Move a call out of "pending", but only if it is still pending.
+
+    Returns True if this call made the change, False if the call had
+    already been resolved (or doesn't exist).
+
+    Why the `AND status = 'pending'`: the dashboard (Approve/Reject) and the
+    proxy (timeout) can both try to resolve the same call at nearly the same
+    moment. Checking and updating in ONE statement means SQLite lets exactly
+    one of them win. Reading the status first and updating in a second step
+    would leave a gap where both see "pending" and both write, so a click
+    could flip a call that had already timed out.
+    """
+    cursor = conn.execute(
+        "UPDATE calls SET status = ? WHERE id = ? AND status = 'pending'",
+        (new_status, call_id),
+    )
+    # rowcount = how many rows the UPDATE changed: 1 if we won, 0 if not.
+    return cursor.rowcount == 1
+
+
+def get_call(conn: sqlite3.Connection, call_id: int) -> sqlite3.Row | None:
+    """One call by id, or None if there's no such call."""
+    return conn.execute("SELECT * FROM calls WHERE id = ?", (call_id,)).fetchone()
 
 
 def finish_call(
