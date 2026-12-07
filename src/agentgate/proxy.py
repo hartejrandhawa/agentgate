@@ -7,7 +7,8 @@ server's tools under the same names. Every call goes through
 AgentGate.call_tool before it reaches the upstream server, which is the
 spot where later milestones add logging, policy checks, approvals and
 undo snapshots. So far it records each call in the SQLite call log (db.py),
-checks it against the policy (policy.py), and forwards the allowed ones.
+checks it against the policy (policy.py), waits for a human when the policy
+asks for approval (approvals.py), and forwards the calls that may go ahead.
 """
 
 import logging
@@ -26,7 +27,7 @@ from mcp.types import (
     TextContent,
 )
 
-from agentgate import db
+from agentgate import approvals, db
 from agentgate.policy import Policy
 
 # Logs go to stderr. Stdout is reserved for MCP messages to the agent.
@@ -85,21 +86,35 @@ class AgentGate:
         decision = self.policy.decide(tool, args)
         db.set_decision(self.conn, call_id, decision.action, decision.rule)
 
-        if decision.action != "allow":
-            if decision.action == "deny":
-                message = f"{tool} was blocked by policy ({decision.rule})"
-            else:
-                # require_approval: approvals arrive in milestone 5. Until
-                # then, blocking is the safe choice.
-                message = (
-                    f"{tool} needs human approval ({decision.rule}), "
-                    "and approvals aren't available yet, so it was blocked"
+        if decision.action == "deny":
+            return self._block(
+                call_id, "denied", f"{tool} was blocked by policy ({decision.rule})"
+            )
+
+        if decision.action == "require_approval":
+            db.mark_pending(self.conn, call_id)
+            timeout = self.policy.approval_timeout_seconds
+            logger.info(
+                "?  #%d %s is waiting for approval in the dashboard (up to %.0f s)",
+                call_id,
+                tool,
+                timeout,
+            )
+            # The agent's request simply stays open while we wait here.
+            outcome = await approvals.wait_for_decision(self.conn, call_id, timeout)
+            if outcome == "rejected":
+                return self._block(
+                    call_id, "rejected", f"{tool} was rejected by a human reviewer"
                 )
-            logger.info("x  #%d %s: %s", call_id, tool, message)
-            result = error_result(message)
-            # duration_ms=None: the call never reached the upstream server.
-            self._finish(call_id, "denied", result, None)
-            return result
+            if outcome == "timed_out":
+                return self._block(
+                    call_id,
+                    "timed_out",
+                    f"{tool} needed approval ({decision.rule}), but nobody approved "
+                    f"it within {timeout:.0f} seconds, so it was blocked",
+                )
+            logger.info("✓  #%d %s approved", call_id, tool)
+            # Approved: fall through and forward it like an allowed call.
 
         # perf_counter is a clock meant for measuring durations (it never jumps
         # backwards the way the wall clock can when the system time changes).
@@ -125,6 +140,14 @@ class AgentGate:
             "ERROR" if result.is_error else "ok",
             duration_ms,
         )
+        return result
+
+    def _block(self, call_id: int, status: str, message: str) -> CallToolResult:
+        """End a call without forwarding it, and tell the agent why."""
+        logger.info("x  #%d %s", call_id, message)
+        result = error_result(message)
+        # duration_ms=None: the call never reached the upstream server.
+        self._finish(call_id, status, result, None)
         return result
 
     def _finish(

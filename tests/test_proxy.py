@@ -1,4 +1,4 @@
-"""End-to-end tests for the proxy: the call log and policy enforcement.
+"""End-to-end tests for the proxy: the call log, the policy and approvals.
 
 No subprocesses here: the MCP Client can connect to a server object
 in-process, so the "upstream" is the demo server running inside the test.
@@ -7,11 +7,12 @@ That keeps the tests fast and their failures easy to read.
 
 import json
 
+import anyio
 import pytest
 from mcp import Client
 from mcp.types import CallToolRequestParams
 
-from agentgate import db
+from agentgate import approvals, db
 from agentgate.demo_server import create_server
 from agentgate.policy import Policy
 from agentgate.proxy import AgentGate
@@ -108,6 +109,8 @@ class TestPolicyEnforcement:
         return Policy.model_validate(
             {
                 "default": "allow",
+                # Short, so the timeout test doesn't take two minutes.
+                "approval_timeout_seconds": 0.3,
                 "tools": {
                     "send_email": {"action": "deny"},
                     "pay_invoice": {
@@ -143,25 +146,77 @@ class TestPolicyEnforcement:
         assert row["decision"] == "allow"
         assert row["rule"] == "tools.pay_invoice"
 
-    async def test_large_payment_is_held(self, gate, conn):
+    # autouse=True: every test in this class gets this fixture without asking.
+    @pytest.fixture(autouse=True)
+    def fast_polling(self, monkeypatch):
+        """Check for decisions every 0.01 s instead of 0.5 s, to keep tests quick.
+
+        monkeypatch changes the value for one test and puts it back afterwards.
+        """
+        monkeypatch.setattr(approvals, "POLL_INTERVAL_SECONDS", 0.01)
+
+    async def test_large_payment_goes_through_when_approved(self, gate, conn):
+        # Two things at once, like real life: the proxy waits for a decision
+        # while a "human" (the decide_when_pending task) approves it.
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(decide_when_pending, conn, "approved")
+            result = await call(gate, "pay_invoice", {"invoice_id": "INV-2", "amount": 500})
+
+        assert not result.is_error
+        assert "Paid 500.00" in result.content[0].text  # type: ignore[union-attr]
+        [row] = db.recent_calls(conn)
+        assert row["status"] == "completed"
+        assert row["decision"] == "require_approval"
+        assert row["rule"].startswith("tools.pay_invoice.rules[0]")
+
+    async def test_large_payment_is_blocked_when_rejected(self, gate, conn):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(decide_when_pending, conn, "rejected")
+            result = await call(gate, "pay_invoice", {"invoice_id": "INV-2", "amount": 500})
+
+        assert result.is_error
+        assert "rejected by a human" in result.content[0].text  # type: ignore[union-attr]
+        [row] = db.recent_calls(conn)
+        assert row["status"] == "rejected"
+        assert row["duration_ms"] is None  # never forwarded
+
+    async def test_large_payment_times_out_when_nobody_decides(self, gate, conn):
         result = await call(gate, "pay_invoice", {"invoice_id": "INV-2", "amount": 500})
 
         assert result.is_error
-        assert "needs human approval" in result.content[0].text  # type: ignore[union-attr]
+        assert "nobody approved it" in result.content[0].text  # type: ignore[union-attr]
         [row] = db.recent_calls(conn)
-        assert row["status"] == "denied"
-        assert row["decision"] == "require_approval"
-        assert row["rule"].startswith("tools.pay_invoice.rules[0]")
+        assert row["status"] == "timed_out"
+
+    async def test_other_calls_keep_working_while_one_waits(self, gate, conn):
+        results = {}
+
+        async def big_payment():
+            results["pay"] = await call(gate, "pay_invoice", {"invoice_id": "I", "amount": 500})
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(big_payment)
+            await wait_until_pending(conn)
+            # The payment is waiting. A different call still goes straight through.
+            results["list"] = await call(gate, "list_files", {})
+            assert "pay" not in results  # still waiting
+            [pending] = [r for r in db.recent_calls(conn) if r["status"] == "pending"]
+            db.resolve_pending(conn, pending["id"], "approved")
+
+        assert not results["list"].is_error
+        assert not results["pay"].is_error
 
     @pytest.mark.parametrize("sneaky_amount", ["500", "NaN", "lots", True])
     async def test_odd_amounts_cannot_sneak_past_the_rule(self, gate, conn, sneaky_amount):
         # Without a policy, the demo server pays "500" as 500.00 and even
-        # pays "NaN". Through the proxy, none of these may go through.
+        # pays "NaN". Through the proxy, none of these may go through
+        # without a human: "500" waits for approval (and times out here),
+        # the rest are denied outright.
         result = await call(gate, "pay_invoice", {"invoice_id": "X", "amount": sneaky_amount})
 
         assert result.is_error
         [row] = db.recent_calls(conn)
-        assert row["status"] == "denied"
+        assert row["status"] in ("denied", "timed_out")
 
     async def test_unlisted_tool_uses_the_default(self, gate, conn):
         await call(gate, "list_files", {})
@@ -169,3 +224,21 @@ class TestPolicyEnforcement:
         [row] = db.recent_calls(conn)
         assert row["decision"] == "allow"
         assert row["rule"] == "default"
+
+
+async def wait_until_pending(conn) -> int:
+    """Wait for a call to show up as pending, and return its id."""
+    # fail_after: give up (and fail the test) if this takes more than 5 s,
+    # so a bug makes the test fail instead of hang forever.
+    with anyio.fail_after(5):
+        while True:
+            for row in db.recent_calls(conn):
+                if row["status"] == "pending":
+                    return row["id"]
+            await anyio.sleep(0.01)
+
+
+async def decide_when_pending(conn, decision: str) -> None:
+    """Play the human at the dashboard: wait for a pending call, then decide."""
+    call_id = await wait_until_pending(conn)
+    assert db.resolve_pending(conn, call_id, decision)
