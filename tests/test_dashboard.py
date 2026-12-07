@@ -7,7 +7,7 @@ starting a real server or opening a port.
 import pytest
 from fastapi.testclient import TestClient
 
-from agentgate import db
+from agentgate import db, snapshots
 from agentgate.dashboard.app import create_app
 
 # Headers the dashboard page sends with every button click.
@@ -125,3 +125,84 @@ def test_unknown_host_name_is_refused(db_path):
 def test_dashboard_works_before_the_proxy_has_run(tmp_path):
     client = TestClient(create_app(tmp_path / "new.db", allowed_hosts=["testserver"]))
     assert client.get("/api/calls").json() == []
+
+
+# --- undo ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    folder = tmp_path / "workspace"
+    folder.mkdir()
+    return folder
+
+
+def write_through_proxy(conn, workspace, path, content):
+    """Do what the proxy does around a write_file call that has `undo:`."""
+    call_id = db.insert_call(conn, "write_file", {"path": path, "content": content})
+    snapshots.take_snapshot(conn, call_id, workspace, "path", {"path": path})
+    (workspace / path).write_text(content)
+    snapshots.record_after(conn, call_id)
+    db.finish_call(
+        conn, call_id, status="completed", result_json="{}", is_error=False, duration_ms=1.0
+    )
+    return call_id
+
+
+def undo_state(client, call_id):
+    [call] = [c for c in client.get("/api/calls").json() if c["id"] == call_id]
+    return call["undo"]
+
+
+def test_undo_restores_the_file(client, conn, workspace):
+    (workspace / "notes.txt").write_text("before")
+    call_id = write_through_proxy(conn, workspace, "notes.txt", "after")
+    assert undo_state(client, call_id) == {"state": "available", "reason": None}
+
+    response = client.post(f"/api/calls/{call_id}/undo", headers=PAGE_HEADERS)
+
+    assert response.status_code == 200
+    assert "restored notes.txt" in response.json()["message"]
+    assert (workspace / "notes.txt").read_text() == "before"
+    assert undo_state(client, call_id)["state"] == "undone"
+
+
+def test_undo_twice_is_a_conflict(client, conn, workspace):
+    call_id = write_through_proxy(conn, workspace, "new.txt", "x")
+    client.post(f"/api/calls/{call_id}/undo", headers=PAGE_HEADERS)
+
+    response = client.post(f"/api/calls/{call_id}/undo", headers=PAGE_HEADERS)
+    assert response.status_code == 409
+    assert "already been undone" in response.json()["detail"]
+
+
+def test_undo_after_a_later_change_is_a_conflict(client, conn, workspace):
+    first = write_through_proxy(conn, workspace, "notes.txt", "v1")
+    write_through_proxy(conn, workspace, "notes.txt", "v2")
+
+    response = client.post(f"/api/calls/{first}/undo", headers=PAGE_HEADERS)
+    assert response.status_code == 409
+    assert (workspace / "notes.txt").read_text() == "v2"
+
+
+def test_calls_without_a_snapshot_are_not_reversible(client, conn):
+    call_id = db.insert_call(conn, "send_email", {"to": "a@b.c"})
+    assert undo_state(client, call_id) == {"state": "none", "reason": None}
+    assert client.post(f"/api/calls/{call_id}/undo", headers=PAGE_HEADERS).status_code == 404
+
+
+def test_skipped_snapshot_explains_why(client, conn, workspace):
+    call_id = db.insert_call(conn, "write_file", {"path": "../x"})
+    snapshots.take_snapshot(conn, call_id, workspace, "path", {"path": "../x"})
+
+    state = undo_state(client, call_id)
+    assert state["state"] == "unavailable"
+    assert "outside the workspace" in state["reason"]
+
+
+def test_undo_needs_the_page_header(client, conn, workspace):
+    (workspace / "notes.txt").write_text("before")
+    call_id = write_through_proxy(conn, workspace, "notes.txt", "after")
+
+    assert client.post(f"/api/calls/{call_id}/undo").status_code == 403
+    assert (workspace / "notes.txt").read_text() == "after"
