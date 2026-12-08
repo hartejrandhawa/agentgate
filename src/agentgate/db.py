@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS calls (
     ts          TEXT    NOT NULL,   -- when the call arrived, ISO 8601 in UTC
     tool        TEXT    NOT NULL,
     args_json   TEXT    NOT NULL,   -- the arguments, as JSON text
-    status      TEXT    NOT NULL,   -- received / completed / failed / denied (more later)
+    status      TEXT    NOT NULL,   -- received / pending / completed / ... (see top of file)
     decision    TEXT,               -- policy decision: allow / deny / require_approval
     rule        TEXT,               -- which part of the policy decided
     result_json TEXT,               -- what we sent back to the agent, as JSON
@@ -172,7 +172,7 @@ def finish_call(
 
 
 def recent_calls(conn: sqlite3.Connection, limit: int = 50) -> list[sqlite3.Row]:
-    """The newest calls first. Used by tests now and by the dashboard later."""
+    """The newest calls first."""
     return conn.execute(
         "SELECT * FROM calls ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()

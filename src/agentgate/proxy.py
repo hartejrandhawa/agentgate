@@ -4,12 +4,12 @@
 
 To the agent, agentgate *is* the tool server: it offers the upstream
 server's tools under the same names. Every call goes through
-AgentGate.call_tool before it reaches the upstream server, which is the
-spot where later milestones add logging, policy checks, approvals and
-undo snapshots. So far it records each call in the SQLite call log (db.py),
-checks it against the policy (policy.py), waits for a human when the policy
-asks for approval (approvals.py), saves an undo copy of files that are about
-to change (snapshots.py), and forwards the calls that may go ahead.
+AgentGate.call_tool before it reaches the upstream server. There it:
+  1. records the call in the SQLite call log (db.py)
+  2. checks it against the policy (policy.py)
+  3. waits for a human, if the policy asks for approval (approvals.py)
+  4. saves an undo copy of a file that's about to change (snapshots.py)
+  5. forwards it, and records the result
 """
 
 import logging
@@ -50,8 +50,9 @@ def error_result(message: str) -> CallToolResult:
 class AgentGate:
     """Holds the connection to the upstream server and handles each request.
 
-    It's a class because later milestones add more state (the database,
-    the policy, ...) and the request handlers need access to all of it.
+    It's a class because the request handlers need several shared things
+    (the upstream connection, the database, the policy), and an object
+    keeps them together.
     """
 
     def __init__(self, upstream: Client, conn: sqlite3.Connection, policy: Policy):
@@ -185,6 +186,22 @@ class AgentGate:
         )
 
 
+def build_server(gate: AgentGate, instructions: str | None = None) -> Server:
+    """The MCP server the agent talks to, with requests routed to `gate`.
+
+    Separate from run_proxy so tests can connect to it in-process, without
+    stdin/stdout.
+    """
+    # The low-level Server lets us supply the tool list ourselves (copied
+    # from upstream), instead of declaring tools as Python functions.
+    return Server(
+        "agentgate",
+        instructions=instructions,  # the upstream server's hints for the agent
+        on_list_tools=gate.list_tools,
+        on_call_tool=gate.call_tool,
+    )
+
+
 async def run_proxy(upstream_command: list[str], db_path: str, policy: Policy) -> None:
     """Start the upstream server, then serve the agent over our own stdin/stdout."""
     conn = db.init_db(db_path)
@@ -211,15 +228,7 @@ async def run_proxy(upstream_command: list[str], db_path: str, policy: Policy) -
         # the agent disconnects, both blocks exit and the subprocess is stopped.
         async with Client(upstream_params) as upstream:
             gate = AgentGate(upstream, conn, policy)
-
-            # The low-level Server lets us supply the tool list ourselves (copied
-            # from upstream), instead of declaring tools as Python functions.
-            server = Server(
-                "agentgate",
-                instructions=upstream.instructions,  # pass along the upstream server's hints for the agent
-                on_list_tools=gate.list_tools,
-                on_call_tool=gate.call_tool,
-            )
+            server = build_server(gate, upstream.instructions)
 
             logger.info("ready, serving the agent over stdio")
             async with stdio_server() as (read_stream, write_stream):
