@@ -38,8 +38,10 @@ The docs left a few things unclear, so these were confirmed by reading
 - `CallToolResult` fields are snake_case: `content`, `structured_content`, `is_error`.
 - A tool error comes back as `is_error=True` (no exception). `MCPError` is raised only
   for protocol-level (JSON-RPC) errors.
-- `Client` has a response cache (`cache=CacheConfig()`). **To check in M2:** make sure it never
-  caches `tools/call` results, since every call must reach the policy check.
+- `Client` has a response cache (`cache=CacheConfig()`). **Checked:** it only caches the four
+  list methods (`tools/list`, `prompts/list`, `resources/list`, resource templates), never
+  `tools/call` (see `Client._cached_fetch` in `mcp/client/client.py`). So every call reaches the
+  policy check.
 
 ## Misc
 
