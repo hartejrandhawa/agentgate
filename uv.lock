@@ -13,6 +13,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "mcp" },
+    { name = "pydantic" },
     { name = "pyyaml" },
     { name = "uvicorn" },
 ]
@@ -26,6 +27,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.165.2" },
     { name = "mcp", specifier = ">=2.3,<3" },
+    { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "uvicorn", specifier = ">=0.55.0" },
 ]
