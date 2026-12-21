@@ -7,6 +7,8 @@ authors = [
     { name = "Hartej Randhawa", email = "HartejR03@gmail.com" }
 ]
 requires-python = ">=3.15"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "fastapi>=0.165.2",
     "mcp>=2.3,<3",
@@ -14,6 +16,9 @@ dependencies = [
     "pyyaml>=6.0.4",
     "uvicorn>=0.55.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/hartejrandhawa/agentgate"
 
 [project.scripts]
 agentgate = "agentgate.cli:main"
