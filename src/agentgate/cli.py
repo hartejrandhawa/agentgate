@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from importlib.metadata import version
 
 from agentgate.policy import Policy, PolicyError, load_policy
 from agentgate.proxy import run_proxy
@@ -21,9 +22,16 @@ from agentgate.proxy import run_proxy
 logger = logging.getLogger("agentgate.cli")
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    """Run the command line. `argv` is the arguments without the program name;
+    None (the normal case) means "read them from sys.argv". Tests pass a list."""
     parser = argparse.ArgumentParser(
         prog="agentgate", description="Guardrail proxy for MCP tool servers"
+    )
+    # The version installed by uv, read from the package's metadata, so it
+    # can't drift from pyproject.toml. (There is no agentgate.__version__.)
+    parser.add_argument(
+        "--version", action="version", version=f"agentgate {version('agentgate')}"
     )
     # Subcommands, like `git commit` / `git push`.
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -58,7 +66,7 @@ def main() -> None:
         "--port", type=int, default=8765, help="port to listen on (default: 8765)"
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Send log lines to stderr, never stdout (stdout carries MCP messages).
     logging.basicConfig(
