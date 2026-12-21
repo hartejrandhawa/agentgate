@@ -14,3 +14,8 @@ demo_workspace/
 # Secrets: never commit these
 .env
 .env.*
+
+# Editor / OS / tool clutter
+.DS_Store
+.ruff_cache/
+.claude/settings.local.json
