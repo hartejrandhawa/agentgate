@@ -1,0 +1,26 @@
+# Runs the test suite on every pull request and every push to main.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    strategy:
+      # Run every version to the end, even if one fails, to see them all.
+      fail-fast: false
+      matrix:
+        # The oldest version we support (pyproject.toml) and the newest.
+        python-version: ["3.12", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: ${{ matrix.python-version }}
+      # --locked: fail if uv.lock is out of date with pyproject.toml,
+      # instead of quietly resolving new versions in CI.
+      - run: uv sync --locked
+      - run: uv run pytest -q
