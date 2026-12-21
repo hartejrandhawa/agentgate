@@ -1,5 +1,7 @@
 # agentgate
 
+[![tests](https://github.com/hartejrandhawa/agentgate/actions/workflows/test.yml/badge.svg)](https://github.com/hartejrandhawa/agentgate/actions/workflows/test.yml)
+
 A guardrail proxy for AI agents: it sits between an agent (like Claude Code) and an MCP tool server, logs every tool call, blocks or holds risky ones according to a YAML policy, lets a human approve them in a web dashboard, and can undo file changes.
 
 ```
@@ -12,7 +14,7 @@ The agent sees the same tools as before. agentgate decides what happens to each 
 
 ## Setup
 
-Needs Python 3.15+ and [uv](https://docs.astral.sh/uv/).
+Needs Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 git clone https://github.com/hartejrandhawa/agentgate.git
@@ -55,6 +57,7 @@ To guard a different server, put its command after the last `--` and write a pol
 |---|---|
 | `agentgate proxy [--db FILE] [--policy FILE] -- <server command…>` | Runs the proxy in front of an MCP server. Without `--policy`, every call is allowed (and still logged). |
 | `agentgate dashboard [--db FILE] [--port N]` | Runs the web dashboard on `127.0.0.1` (default port 8765). |
+| `agentgate --version` | Prints the installed version. |
 
 Both default to `--db agentgate.db`. The proxy and the dashboard must use the **same file**: it's how they talk to each other.
 
@@ -146,4 +149,10 @@ uv sync
 uv run pytest
 ```
 
+GitHub Actions runs the same tests on every pull request, on Python 3.12 (the oldest supported) and 3.15.
+
 If `import agentgate` fails on macOS with "No module named 'agentgate'", see [NOTES.md](NOTES.md): iCloud Drive can hide the `.pth` file the editable install relies on.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -46,7 +46,8 @@ The docs left a few things unclear, so these were confirmed by reading
 ## Misc
 
 - There is no `mcp.__version__`. Use `importlib.metadata.version("mcp")`.
-- Python 3.15 works; every dependency installed without problems.
+- Python 3.12 is the oldest version agentgate supports (`sqlite3.connect(autocommit=...)` is new in 3.12).
+  CI runs the tests on 3.12 and 3.15.
 
 ## Gotcha: "No module named 'agentgate'" on macOS
 
