@@ -12,6 +12,15 @@ agent (Claude Code) --stdio--> agentgate --stdio--> real MCP server
 
 The agent sees the same tools as before. agentgate decides what happens to each call.
 
+![Dashboard with a $500 payment and a file delete waiting for approval](docs/approvals.png)
+
+<details>
+<summary>After approving the payment and rejecting the delete</summary>
+
+![Call log showing completed, denied and rejected calls, with an undo button on file changes](docs/call-log.png)
+
+</details>
+
 ## Setup
 
 Needs Python 3.12+ and [uv](https://docs.astral.sh/uv/).
