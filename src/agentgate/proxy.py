@@ -123,8 +123,9 @@ class AgentGate:
 
         # Save a copy of the file this call may change, *after* any approval
         # (so the copy is as fresh as possible) and just before forwarding.
-        tool_policy = self.policy.tools.get(tool)
-        undo = tool_policy.undo if tool_policy else None
+        # lookup(), not tools.get(tool): the entry may be a pattern like "*_file".
+        found = self.policy.lookup(tool)
+        undo = found[1].undo if found else None
         if undo and self.workspace:
             snapshots.take_snapshot(self.conn, call_id, self.workspace, undo.path_arg, args)
 

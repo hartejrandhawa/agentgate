@@ -301,3 +301,33 @@ class TestUndo:
 
         call_id = db.recent_calls(conn)[0]["id"]
         assert db.get_snapshot(conn, call_id) is None
+
+
+class TestUndoThroughAPattern:
+    """`undo:` on a pattern entry (e.g. "*_file") applies to every tool it matches."""
+
+    @pytest.fixture
+    def policy(self, tmp_path):
+        return Policy.model_validate(
+            {
+                "default": "allow",
+                "workspace": str(tmp_path / "workspace"),
+                "tools": {
+                    "*_file": {
+                        "action": "allow",
+                        "undo": {"type": "file", "path_arg": "path"},
+                    },
+                },
+            }
+        )
+
+    async def test_write_matched_by_a_pattern_can_be_undone(self, gate, conn, tmp_path):
+        notes = tmp_path / "workspace" / "notes.txt"
+        await call(gate, "write_file", {"path": "notes.txt", "content": "first"})
+        await call(gate, "write_file", {"path": "notes.txt", "content": "second"})
+
+        row = db.recent_calls(conn)[0]
+        assert row["rule"] == "tools.*_file"
+        assert db.get_snapshot(conn, row["id"]) is not None
+        snapshots.restore_snapshot(conn, row["id"])
+        assert notes.read_text() == "first"
