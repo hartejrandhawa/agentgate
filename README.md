@@ -57,6 +57,7 @@ To guard a different server, put its command after the last `--` and write a pol
 |---|---|
 | `agentgate proxy [--db FILE] [--policy FILE] -- <server command…>` | Runs the proxy in front of an MCP server. Without `--policy`, every call is allowed (and still logged). |
 | `agentgate dashboard [--db FILE] [--port N]` | Runs the web dashboard on `127.0.0.1` (default port 8765). |
+| `agentgate policy check FILE [--tool NAME] [--args JSON]` | Checks a policy file for mistakes. With `--tool`, shows what the policy would do with that call, and why. Nothing is started or logged. |
 | `agentgate --version` | Prints the installed version. |
 
 Both default to `--db agentgate.db`. The proxy and the dashboard must use the **same file**: it's how they talk to each other.
@@ -73,6 +74,7 @@ workspace: demo_workspace       # folder that tool file paths are relative to (n
 tools:
   send_email:  { action: deny }
   delete_file: { action: require_approval, undo: { type: file, path_arg: path } }
+  "*_secret":  { action: deny }   # a pattern: every tool whose name ends in _secret
   pay_invoice:
     action: allow               # used when no rule matches
     rules:                      # checked top to bottom, first match wins
@@ -80,11 +82,26 @@ tools:
         action: require_approval
 ```
 
+- **Patterns:** a tool name can be a pattern: `*` (any characters), `?` (one character), `[abc]` (one of those characters). Matching is case-sensitive.
+- **Which entry applies:** the entry with the tool's exact name; otherwise the **first matching pattern, in file order**; otherwise `default`. So `"*": { action: deny }` above `read_file: { action: allow }` still allows `read_file`.
 - **Actions:** `allow`, `deny` (the agent gets an error and the call never reaches the server), `require_approval` (the call waits for the dashboard).
 - **Rule operators:** `==` `!=` `>` `>=` `<` `<=` `in` (argument is one of a list) `contains` (text contains a substring, or a list contains an item).
 - **Fails closed:** if a rule can't be checked against what the agent sent (`amount: "lots"`, `"NaN"`, `true`), the call is denied. Numeric strings like `"500"` are compared as numbers, because the server would accept them as numbers too.
 - **`workspace`:** a relative path is taken from the folder agentgate runs in, which is where the upstream server starts too.
 - Mistakes in the file (unknown keys, unknown actions, wrong value types) stop agentgate at startup with an error that points at the problem.
+
+### Checking a policy
+
+`agentgate policy check` loads the file and, with `--tool`, dry-runs one call:
+
+```console
+$ uv run agentgate policy check policy.example.yaml --tool pay_invoice --args '{"amount": 500}'
+pay_invoice {"amount": 500}
+  -> require_approval  (tools.pay_invoice.rules[0] (amount > 100))
+  waits up to 120 s for approval in the dashboard
+```
+
+If other entries also matched the tool but lost to the first one, it lists them under "also matched, but ignored", so overlapping patterns don't surprise you.
 
 ### Timeouts: approval vs. the agent
 

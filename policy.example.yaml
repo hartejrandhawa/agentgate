@@ -30,6 +30,11 @@ tools:
       - when: { arg: amount, op: ">", value: 100 }
         action: require_approval
 
+  # A tool name can also be a pattern (quote it: * means something in YAML).
+  # An exact name always wins; otherwise the first matching pattern, top to
+  # bottom. Try:  agentgate policy check policy.example.yaml --tool some_tool
+  # "*":         { action: require_approval }   # every tool not listed above
+
 # Operators for `op`:  ==  !=  >  >=  <  <=  in  contains
 #   in:       the argument is one of a list, e.g. value: [a@x.com, b@x.com]
 #   contains: text contains a substring, or a list contains an item
