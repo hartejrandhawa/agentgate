@@ -7,6 +7,7 @@ capsys collects what was printed.
 """
 
 from importlib.metadata import version
+from pathlib import Path
 
 import pytest
 
@@ -40,3 +41,83 @@ def test_broken_policy_stops_the_proxy_before_it_starts(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "has problems" in err
     assert "default" in err
+
+
+# --- agentgate policy check -------------------------------------------------
+
+EXAMPLE = str(Path(__file__).parent.parent / "policy.example.yaml")
+
+
+def check(*argv: str) -> int:
+    """Run `agentgate policy check ...` and return its exit code."""
+    with pytest.raises(SystemExit) as exit_info:
+        main(["policy", "check", *argv])
+    return exit_info.value.code  # type: ignore[return-value]
+
+
+def test_check_reports_a_valid_file(capsys):
+    assert check(EXAMPLE) == 0
+    out = capsys.readouterr().out
+    assert "is valid: default allow, 6 tool entries (0 patterns)" in out
+    assert "approval timeout 120 s" in out
+
+
+def test_check_rejects_a_broken_file(tmp_path, capsys):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text("default: allow\ntools:\n  send_email: { action: dney }\n")
+    assert check(str(policy)) == 2
+    assert "tools.send_email.action" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv, message",
+    [
+        (["--tool", "x", "--args", "{not json"], "not valid JSON"),
+        (["--tool", "x", "--args", "[1, 2]"], "must be a JSON object"),
+        (["--args", "{}"], "--args needs --tool"),
+    ],
+)
+def test_check_rejects_bad_options(argv, message, capsys):
+    assert check(EXAMPLE, *argv) == 2
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "tool, args, expected",
+    [
+        ("pay_invoice", '{"amount": 500}', "-> require_approval  (tools.pay_invoice.rules[0]"),
+        ("pay_invoice", '{"amount": 5}', "-> allow  (tools.pay_invoice)"),
+        ("send_email", "{}", "-> deny  (tools.send_email)"),
+        ("anything_else", "{}", "-> allow  (default)"),
+    ],
+)
+def test_check_dry_runs_a_call(tool, args, expected, capsys):
+    assert check(EXAMPLE, "--tool", tool, "--args", args) == 0
+    assert expected in capsys.readouterr().out
+
+
+def test_check_mentions_approval_wait_and_undo(capsys):
+    check(EXAMPLE, "--tool", "delete_file", "--args", '{"path": "a.txt"}')
+    out = capsys.readouterr().out
+    assert "waits up to 120 s for approval" in out
+    assert "saves an undo copy of the file named in its 'path' argument" in out
+
+
+def test_check_points_out_patterns_that_lost(tmp_path, capsys):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "default: deny\n"
+        "tools:\n"
+        '  "*": { action: deny }\n'
+        "  read_file: { action: allow }\n"
+        '  "read_*": { action: require_approval }\n'
+    )
+    assert check(str(policy), "--tool", "read_file") == 0
+    out = capsys.readouterr().out
+    assert "-> allow  (tools.read_file)" in out
+    assert "also matched, but ignored: *, read_*" in out
+
+    assert check(str(policy), "--tool", "write_file") == 0
+    out = capsys.readouterr().out
+    assert "-> deny  (tools.*)" in out
+    assert "also matched" not in out
