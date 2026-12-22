@@ -10,6 +10,15 @@ Example (see policy.example.yaml for a full one):
         rules:                      # checked in order, first match wins
           - when: { arg: amount, op: ">", value: 100 }
             action: require_approval
+      "delete_*":   { action: require_approval }   # a pattern: any tool named delete_...
+
+Which `tools:` entry applies to a call:
+  1. the entry whose key is exactly the tool name, if there is one;
+  2. otherwise the first *pattern* key that matches, in file order (the same
+     "first match wins" idea as `rules:`). A pattern is a key with * (any
+     characters, dots and slashes included), ? (one character) or [abc]
+     (one of those characters);
+  3. otherwise `default`.
 
 Two parts:
   * pydantic models that check the file's shape when it's loaded, so a typo
@@ -24,6 +33,7 @@ file: whoever can edit the YAML would then be able to run any Python code.
 
 import math
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,6 +47,9 @@ Op = Literal["==", "!=", ">", ">=", "<", "<=", "in", "contains"]
 
 # Operators that only make sense for numbers.
 NUMERIC_OPS = {">", ">=", "<", "<="}
+
+# Characters that make a `tools:` key a pattern rather than a tool name.
+WILDCARDS = set("*?[")
 
 
 class StrictModel(BaseModel):
@@ -98,6 +111,9 @@ class Policy(StrictModel):
     # taken from the folder agentgate runs in, which is also where the
     # upstream server starts, so `demo_workspace` means the same folder to both.
     workspace: str | None = None
+    # Keys are tool names or patterns. A dict keeps keys in the order they
+    # were added, and yaml.safe_load and pydantic both add them in file
+    # order, so "first matching pattern in the file" is well defined.
     tools: dict[str, ToolPolicy] = {}
 
     @model_validator(mode="after")
@@ -110,15 +126,41 @@ class Policy(StrictModel):
             )
         return self
 
+    def matching_keys(self, tool: str) -> list[str]:
+        """Every `tools:` key that matches this tool, best first: the exact
+        name (if listed), then matching patterns in file order.
+
+        Only the first one is used. The rest are for `agentgate policy check`,
+        to point out entries that a reader might think apply, but don't.
+        """
+        keys = [tool] if tool in self.tools else []
+        for key in self.tools:
+            # fnmatchcase, not fnmatch: fnmatch follows the operating system's
+            # rules for file names, which ignore case on Windows. Tool names
+            # are case-sensitive everywhere, so "Delete_x" must not match "delete_*".
+            if key != tool and is_pattern(key) and fnmatchcase(tool, key):
+                keys.append(key)
+        return keys
+
+    def lookup(self, tool: str) -> tuple[str, "ToolPolicy"] | None:
+        """The `tools:` entry that applies to this tool, with its key, or None
+        if none does (then `default` applies)."""
+        keys = self.matching_keys(tool)
+        if not keys:
+            return None
+        return keys[0], self.tools[keys[0]]
+
     def decide(self, tool: str, args: dict[str, Any]) -> "Decision":
         """Decide what to do with one call. Returns the action and why."""
-        tool_policy = self.tools.get(tool)
-        if tool_policy is None:
+        found = self.lookup(tool)
+        if found is None:
             return Decision(self.default, "default")
+        # `key` is the tool name, or the pattern that matched it, e.g. "delete_*".
+        key, tool_policy = found
 
         # enumerate() gives each rule's position too, for the explanation.
         for index, rule in enumerate(tool_policy.rules):
-            where = f"tools.{tool}.rules[{index}]"
+            where = f"tools.{key}.rules[{index}]"
             cond = rule.when
             try:
                 matched = condition_matches(cond, args)
@@ -132,7 +174,7 @@ class Policy(StrictModel):
                     rule.action, f"{where} ({cond.arg} {cond.op} {cond.value!r})"
                 )
 
-        return Decision(tool_policy.action, f"tools.{tool}")
+        return Decision(tool_policy.action, f"tools.{key}")
 
 
 # frozen=True makes a Decision read-only once created, like a tuple.
@@ -153,6 +195,11 @@ class CannotEvaluate(Exception):
 
 class PolicyError(Exception):
     """The policy file is missing, isn't valid YAML, or has the wrong shape."""
+
+
+def is_pattern(key: str) -> bool:
+    """True if a `tools:` key is a pattern like "delete_*", not a tool name."""
+    return any(char in WILDCARDS for char in key)
 
 
 def is_number(value: Any) -> bool:

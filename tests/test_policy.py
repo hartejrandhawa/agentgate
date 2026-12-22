@@ -210,7 +210,11 @@ def test_undo_needs_a_workspace():
         Policy.model_validate({"default": "allow", "tools": {"write_file": undo_tool}})
 
     policy = Policy.model_validate(
-        {"default": "allow", "workspace": "demo_workspace", "tools": {"write_file": undo_tool}}
+        {
+            "default": "allow",
+            "workspace": "demo_workspace",
+            "tools": {"write_file": undo_tool},
+        }
     )
     assert policy.workspace == "demo_workspace"
 
@@ -244,6 +248,95 @@ def test_yaml_cannot_create_python_objects(tmp_path):
     path.write_text("default: !!python/object/apply:os.system ['echo hacked']\n")
     with pytest.raises(PolicyError, match="not valid YAML"):
         load_policy(path)
+
+
+# --- patterns in tool names -------------------------------------------------
+
+
+def policy_with(tools: dict, **top) -> Policy:
+    """Like make_policy, but takes a dict, because keys such as "delete_*"
+    can't be written as Python keyword arguments. Keys stay in this order."""
+    return Policy.model_validate({"default": "allow", **top, "tools": tools})
+
+
+def test_pattern_matches_tool_names():
+    policy = policy_with({"delete_*": {"action": "deny"}})
+    decision = policy.decide("delete_file", {})
+    assert decision.action == "deny"
+    assert decision.rule == "tools.delete_*"  # says which pattern decided
+    assert policy.decide("read_file", {}).action == "allow"  # default
+
+
+def test_exact_name_beats_a_pattern_even_if_listed_later():
+    policy = policy_with(
+        {"*": {"action": "deny"}, "read_file": {"action": "allow"}}, default="deny"
+    )
+    assert policy.decide("read_file", {}).rule == "tools.read_file"
+    assert policy.decide("read_file", {}).action == "allow"
+    assert policy.decide("write_file", {}).action == "deny"
+
+
+def test_first_matching_pattern_in_file_order_wins():
+    policy = policy_with(
+        {"delete_*": {"action": "require_approval"}, "*_file": {"action": "deny"}}
+    )
+    # Both patterns match delete_file; the first one in the file decides.
+    assert policy.decide("delete_file", {}).action == "require_approval"
+    assert policy.decide("write_file", {}).action == "deny"
+
+
+def test_star_on_its_own_catches_every_unlisted_tool():
+    policy = policy_with({"*": {"action": "require_approval"}})
+    for tool in ["a", "github.create_issue", "fs/write"]:
+        assert policy.decide(tool, {}).action == "require_approval"
+
+
+def test_patterns_are_case_sensitive():
+    policy = policy_with({"delete_*": {"action": "deny"}})
+    assert policy.decide("Delete_file", {}).action == "allow"
+
+
+def test_question_mark_and_character_classes():
+    policy = policy_with({"[ab]_?": {"action": "deny"}})
+    assert policy.decide("a_1", {}).action == "deny"
+    assert policy.decide("b_x", {}).action == "deny"
+    assert policy.decide("c_1", {}).action == "allow"
+    assert policy.decide("a_12", {}).action == "allow"  # ? is exactly one character
+
+
+def test_pattern_entries_can_have_rules():
+    policy = policy_with(
+        {"pay_*": {"action": "allow", "rules": [rule("amount", ">", 100)]}}
+    )
+    decision = policy.decide("pay_invoice", {"amount": 500})
+    assert decision.action == "require_approval"
+    assert decision.rule.startswith("tools.pay_*.rules[0]")
+    assert policy.decide("pay_invoice", {"amount": 5}).rule == "tools.pay_*"
+
+
+def test_matching_keys_lists_every_match_best_first():
+    policy = policy_with(
+        {
+            "*": {"action": "deny"},
+            "delete_*": {"action": "deny"},
+            "delete_file": {"action": "require_approval"},
+            "read_*": {"action": "allow"},
+        }
+    )
+    assert policy.matching_keys("delete_file") == ["delete_file", "*", "delete_*"]
+    found = policy.lookup("delete_file")
+    assert found is not None and found[0] == "delete_file"
+    assert policy.matching_keys("other") == ["*"]
+    assert Policy.model_validate({"default": "allow"}).lookup("other") is None
+
+
+def test_undo_on_a_pattern_still_needs_a_workspace():
+    undo_tool = {"action": "allow", "undo": {"type": "file", "path_arg": "path"}}
+    with pytest.raises(ValueError, match="need a top-level `workspace:`"):
+        policy_with({"*_file": undo_tool})
+    policy = policy_with({"*_file": undo_tool}, workspace="ws")
+    found = policy.lookup("write_file")
+    assert found is not None and found[1].undo is not None
 
 
 # --- the example file -------------------------------------------------------
