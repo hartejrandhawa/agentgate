@@ -94,7 +94,7 @@ tools:
 - **Patterns:** a tool name can be a pattern: `*` (any characters), `?` (one character), `[abc]` (one of those characters). Matching is case-sensitive.
 - **Which entry applies:** the entry with the tool's exact name; otherwise the **first matching pattern, in file order**; otherwise `default`. So `"*": { action: deny }` above `read_file: { action: allow }` still allows `read_file`.
 - **Actions:** `allow`, `deny` (the agent gets an error and the call never reaches the server), `require_approval` (the call waits for the dashboard).
-- **Rule operators:** `==` `!=` `>` `>=` `<` `<=` `in` (argument is one of a list) `contains` (text contains a substring, or a list contains an item).
+- **Rule operators:** `==` `!=` `>` `>=` `<` `<=` `in` (argument is one of a list) `contains` (text contains a substring, or a list contains an item). `contains` ignores upper/lower case, so `password` also catches `Password`; `==`, `!=` and `in` are exact.
 - **Fails closed:** if a rule can't be checked against what the agent sent (`amount: "lots"`, `"NaN"`, `true`), the call is denied. Numeric strings like `"500"` are compared as numbers, because the server would accept them as numbers too.
 - **`workspace`:** a relative path is taken from the folder agentgate runs in, which is where the upstream server starts too.
 - Mistakes in the file (unknown keys, unknown actions, wrong value types) stop agentgate at startup with an error that points at the problem.
