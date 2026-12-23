@@ -108,9 +108,13 @@ class AgentGate:
             # The agent's request simply stays open while we wait here.
             outcome = await approvals.wait_for_decision(self.conn, call_id, timeout)
             if outcome == "rejected":
-                return self._block(
-                    call_id, "rejected", f"{tool} was rejected by a human reviewer"
-                )
+                message = f"{tool} was rejected by a human reviewer"
+                call = db.get_call(self.conn, call_id)
+                if call and call["note"]:
+                    # Tells the agent what to do instead, so it can correct
+                    # course rather than give up or try the same thing again.
+                    message += f", who said: {call['note']}"
+                return self._block(call_id, "rejected", message)
             if outcome == "timed_out":
                 return self._block(
                     call_id,

@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS calls (
     result_json TEXT,               -- what we sent back to the agent, as JSON
     is_error    INTEGER,            -- 1 if the tool reported an error, 0 if not
     duration_ms REAL,               -- how long upstream took
-    expires_at  TEXT                -- if it needed approval: the deadline for deciding
+    expires_at  TEXT,               -- if it needed approval: the deadline for deciding
+    note        TEXT                -- if a human rejected it: what they told the agent
 )
 """
 
@@ -72,7 +73,12 @@ CREATE TABLE IF NOT EXISTS snapshots (
 # number per file for exactly this, `PRAGMA user_version`, which starts at 0.
 #   0: a new, empty file, or one made before we kept track (no expires_at)
 #   1: calls.expires_at added
-SCHEMA_VERSION = 1
+#   2: calls.note added
+SCHEMA_VERSION = 2
+
+# Columns added to `calls` since version 0, for upgrading older files. To add
+# another one: put it in SCHEMA and here, and raise SCHEMA_VERSION.
+ADDED_COLUMNS = {"expires_at": "TEXT", "note": "TEXT"}
 
 
 def init_db(path: str | Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
@@ -142,10 +148,12 @@ def upgrade_schema(conn: sqlite3.Connection) -> None:
             conn.execute(SCHEMA)
             conn.execute(SNAPSHOTS_SCHEMA)
             columns = [row["name"] for row in conn.execute("PRAGMA table_info(calls)")]
-            if "expires_at" not in columns:
-                conn.execute("ALTER TABLE calls ADD COLUMN expires_at TEXT")
-            # PRAGMA doesn't accept ? placeholders. An f-string is fine here
-            # because the value is our own constant, never outside input.
+            # Column names and PRAGMA values can't be ? placeholders. F-strings
+            # are fine here because these are our own constants, never outside
+            # input.
+            for name, sql_type in ADDED_COLUMNS.items():
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE calls ADD COLUMN {name} {sql_type}")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except BaseException:
@@ -215,8 +223,14 @@ def is_expired(call: sqlite3.Row) -> bool:
     return call["expires_at"] is None or call["expires_at"] <= now_iso()
 
 
-def decide_pending(conn: sqlite3.Connection, call_id: int, new_status: str) -> bool:
+def decide_pending(
+    conn: sqlite3.Connection, call_id: int, new_status: str, note: str | None = None
+) -> bool:
     """Record a human's decision: "approved" or "rejected". True if it counted.
+
+    `note` is what a reviewer wants the agent to know about a rejection. It's
+    saved in the same UPDATE as the status, so the proxy can never see
+    "rejected" before the note is there.
 
     Like resolve_pending below, but it also refuses once the deadline has
     passed. The deadline is part of the same UPDATE, so there's no gap between
@@ -224,8 +238,11 @@ def decide_pending(conn: sqlite3.Connection, call_id: int, new_status: str) -> b
     and in SQL `NULL > x` is never true, so those calls are refused as well.)
     """
     cursor = conn.execute(
-        "UPDATE calls SET status = ? WHERE id = ? AND status = 'pending' AND expires_at > ?",
-        (new_status, call_id, now_iso()),
+        """
+        UPDATE calls SET status = ?, note = ?
+        WHERE id = ? AND status = 'pending' AND expires_at > ?
+        """,
+        (new_status, note, call_id, now_iso()),
     )
     return cursor.rowcount == 1
 
