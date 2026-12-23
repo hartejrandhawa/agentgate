@@ -230,6 +230,15 @@ def as_number(value: Any, arg: str) -> float:
     return number
 
 
+def fold_case(value: Any) -> Any:
+    """Text with upper/lower case differences removed; anything else unchanged.
+
+    casefold() is lower() made for comparing: it also handles letters that
+    lower() leaves different, such as the German "ß" and "SS".
+    """
+    return value.casefold() if isinstance(value, str) else value
+
+
 def condition_matches(cond: Condition, args: dict[str, Any]) -> bool:
     """True if the call's arguments meet the condition."""
     if cond.arg not in args:
@@ -266,11 +275,16 @@ def condition_matches(cond: Condition, args: dict[str, Any]) -> bool:
             return actual in cond.value
         case "contains":
             # Substring for text ("body contains 'password'"), item for lists.
+            # Upper and lower case count as the same here, or writing "Password"
+            # would be a way round a rule about "password". (== and in stay
+            # exact: they're for naming one specific value, not for searching.)
             if not isinstance(actual, (str, list)):
                 raise CannotEvaluate(f"{cond.arg}={actual!r} is not text or a list")
             if isinstance(actual, str) and not isinstance(cond.value, str):
                 raise CannotEvaluate(f"can't look for {cond.value!r} inside text")
-            return cond.value in actual
+            if isinstance(actual, str):
+                return fold_case(cond.value) in fold_case(actual)
+            return fold_case(cond.value) in [fold_case(item) for item in actual]
 
     # Only reached if a new op is added to `Op` without handling it above.
     raise CannotEvaluate(f"unknown op {cond.op!r}")

@@ -106,7 +106,12 @@ def test_rule_order_matters():
         ("in", ["a@x.com", "b@x.com"], "c@x.com", False),
         ("contains", "password", "my password is hunter2", True),
         ("contains", "password", "nothing to see", False),
+        ("contains", "password", "My PASSWORD is hunter2", True),  # case is ignored
+        ("contains", "Password", "my password is hunter2", True),
         ("contains", "urgent", ["urgent", "finance"], True),
+        ("contains", "urgent", ["Urgent", 7], True),
+        ("contains", "urgent", ["not urgent"], False),  # a whole item, not part of one
+        ("contains", 7, [7, "x"], True),
     ],
 )
 def test_operators(op, value, actual, expected):

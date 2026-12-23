@@ -38,3 +38,4 @@ tools:
 # Operators for `op`:  ==  !=  >  >=  <  <=  in  contains
 #   in:       the argument is one of a list, e.g. value: [a@x.com, b@x.com]
 #   contains: text contains a substring, or a list contains an item
+#             (ignores upper/lower case; == and in don't)
