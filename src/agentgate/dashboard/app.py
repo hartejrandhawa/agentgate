@@ -94,6 +94,11 @@ def list_calls(
     calls = []
     for row in rows:
         call = row_to_dict(row)
+        if db.is_expired(row):
+            # Only in what we send to the page. The row itself stays "pending":
+            # that's the last thing the proxy wrote, and reading the list
+            # shouldn't change the log.
+            call["status"] = "expired"
         call["undo"] = undo_info(row, snaps.get(row["id"]))
         calls.append(call)
     return calls
@@ -147,15 +152,19 @@ def undo_info(call: sqlite3.Row, snap: sqlite3.Row | None) -> dict[str, str | No
 
 def resolve(conn: sqlite3.Connection, call_id: int, new_status: str) -> dict[str, Any]:
     """Approve or reject a call, if it's still waiting."""
-    if db.resolve_pending(conn, call_id, new_status):
+    if db.decide_pending(conn, call_id, new_status):
         row = db.get_call(conn, call_id)
         assert row is not None  # we just updated it
         return row_to_dict(row)
 
-    # resolve_pending refused. Work out why, for a useful error.
+    # decide_pending refused. Work out why, for a useful error.
     row = db.get_call(conn, call_id)
     if row is None:
         raise HTTPException(404, f"no call #{call_id}")
+    if db.is_expired(row):
+        raise HTTPException(
+            409, f"call #{call_id} has expired: nothing is waiting for an answer any more"
+        )
     # 409 Conflict: the request was fine, but the call has moved on
     # (e.g. it timed out a moment before the click).
     raise HTTPException(

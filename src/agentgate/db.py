@@ -13,18 +13,22 @@ A call's life in the table:
                    or status "denied"     (the policy blocked it; never forwarded)
 
 Calls that need approval take a detour first:
-    mark_pending()     -> "pending"     (waiting for a human in the dashboard)
-    resolve_pending()  -> "approved"    (then forwarded, ending as "completed"
+    mark_pending()     -> "pending"     (waiting for a human in the dashboard,
+                                         until its deadline, `expires_at`)
+    decide_pending()   -> "approved"    (then forwarded, ending as "completed"
                                          or "failed" like any other call)
                        or "rejected"    (a human said no)
-                       or "timed_out"   (nobody decided in time)
+    resolve_pending()  -> "timed_out"   (nobody decided in time)
                        or "cancelled"   (the agent gave up waiting)
+
+If the proxy is killed while a call waits, nothing is left to move it out of
+"pending". The deadline is how the dashboard can tell (see is_expired).
 """
 
 import json
 import sqlite3
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 # The table, created on first use. `IF NOT EXISTS` makes this safe to run
@@ -40,7 +44,8 @@ CREATE TABLE IF NOT EXISTS calls (
     rule        TEXT,               -- which part of the policy decided
     result_json TEXT,               -- what we sent back to the agent, as JSON
     is_error    INTEGER,            -- 1 if the tool reported an error, 0 if not
-    duration_ms REAL                -- how long upstream took
+    duration_ms REAL,               -- how long upstream took
+    expires_at  TEXT                -- if it needed approval: the deadline for deciding
 )
 """
 
@@ -63,8 +68,15 @@ CREATE TABLE IF NOT EXISTS snapshots (
 """
 
 
+# Which version of the tables above a database file has. SQLite keeps one
+# number per file for exactly this, `PRAGMA user_version`, which starts at 0.
+#   0: a new, empty file, or one made before we kept track (no expires_at)
+#   1: calls.expires_at added
+SCHEMA_VERSION = 1
+
+
 def init_db(path: str | Path) -> sqlite3.Connection:
-    """Open (or create) the database file and make sure the table exists."""
+    """Open (or create) the database file and make sure its tables are up to date."""
     # autocommit=True: every statement is saved the moment it runs. Each of
     # our writes is a single statement, and we want the dashboard to see it
     # straight away, so there's nothing to gain from grouping them.
@@ -79,8 +91,8 @@ def init_db(path: str | Path) -> sqlite3.Connection:
     # setting is stored in the file, so it only really needs setting once.
     use_wal(conn)
 
-    conn.execute(SCHEMA)
-    conn.execute(SNAPSHOTS_SCHEMA)
+    if schema_version(conn) < SCHEMA_VERSION:
+        upgrade_schema(conn)
     return conn
 
 
@@ -103,13 +115,49 @@ def use_wal(conn: sqlite3.Connection) -> None:
             time.sleep(0.02)
 
 
-def now_iso() -> str:
-    """The current time as text, e.g. '2026-12-05T21:14:03.120+00:00'.
+def schema_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def upgrade_schema(conn: sqlite3.Connection) -> None:
+    """Create the tables, or bring an older file up to date, keeping its rows.
+
+    `CREATE TABLE IF NOT EXISTS` does nothing if the table is already there,
+    even if it lacks a new column. So an older file needs an ALTER TABLE.
+    """
+    # The proxy and the dashboard may open an old file at the same moment.
+    # BEGIN IMMEDIATE lets one in and makes the other wait, so they can't both
+    # add the column (the second one would fail). If anything goes wrong
+    # halfway, ROLLBACK leaves the file as it was.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Look again, now that nobody else can be changing it: the other
+        # process may have done the upgrade while we waited our turn.
+        if schema_version(conn) < SCHEMA_VERSION:
+            conn.execute(SCHEMA)
+            conn.execute(SNAPSHOTS_SCHEMA)
+            columns = [row["name"] for row in conn.execute("PRAGMA table_info(calls)")]
+            if "expires_at" not in columns:
+                conn.execute("ALTER TABLE calls ADD COLUMN expires_at TEXT")
+            # PRAGMA doesn't accept ? placeholders. An f-string is fine here
+            # because the value is our own constant, never outside input.
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def now_iso(plus_seconds: float = 0) -> str:
+    """The current time as text, e.g. '2026-12-05T21:14:03.120+00:00', or a
+    time that many seconds from now.
 
     UTC, so times from different machines or time zones compare correctly.
-    ISO 8601 text also sorts in time order, which makes ORDER BY ts work.
+    ISO 8601 text also sorts in time order, which makes ORDER BY ts work, and
+    lets us compare a deadline with the time now using plain < and >.
     """
-    return datetime.now(UTC).isoformat(timespec="milliseconds")
+    when = datetime.now(UTC) + timedelta(seconds=plus_seconds)
+    return when.isoformat(timespec="milliseconds")
 
 
 def insert_call(conn: sqlite3.Connection, tool: str, args: dict) -> int:
@@ -139,13 +187,49 @@ def set_decision(
     )
 
 
-def mark_pending(conn: sqlite3.Connection, call_id: int) -> None:
-    """Mark a call as waiting for a human decision."""
-    conn.execute("UPDATE calls SET status = 'pending' WHERE id = ?", (call_id,))
+def mark_pending(conn: sqlite3.Connection, call_id: int, timeout: float) -> None:
+    """Mark a call as waiting for a human decision, for `timeout` seconds."""
+    conn.execute(
+        "UPDATE calls SET status = 'pending', expires_at = ? WHERE id = ?",
+        (now_iso(plus_seconds=timeout), call_id),
+    )
+
+
+def is_expired(call: sqlite3.Row) -> bool:
+    """True if a call still says "pending" although its deadline has passed.
+
+    The proxy closes a call within a moment of its deadline. So if it's still
+    open, the proxy has most likely been killed, and approving the call would
+    do nothing: there's no one left to forward it.
+
+    A pending call with no deadline comes from before we stored them. It
+    counts as expired too: when we can't tell, don't offer to approve it.
+    """
+    if call["status"] != "pending":
+        return False
+    return call["expires_at"] is None or call["expires_at"] <= now_iso()
+
+
+def decide_pending(conn: sqlite3.Connection, call_id: int, new_status: str) -> bool:
+    """Record a human's decision: "approved" or "rejected". True if it counted.
+
+    Like resolve_pending below, but it also refuses once the deadline has
+    passed. The deadline is part of the same UPDATE, so there's no gap between
+    checking the time and writing the decision. (A missing deadline is NULL,
+    and in SQL `NULL > x` is never true, so those calls are refused as well.)
+    """
+    cursor = conn.execute(
+        "UPDATE calls SET status = ? WHERE id = ? AND status = 'pending' AND expires_at > ?",
+        (new_status, call_id, now_iso()),
+    )
+    return cursor.rowcount == 1
 
 
 def resolve_pending(conn: sqlite3.Connection, call_id: int, new_status: str) -> bool:
     """Move a call out of "pending", but only if it is still pending.
+
+    Used by the proxy, which is allowed to do this after the deadline: that's
+    when it records "timed_out". Human decisions go through decide_pending.
 
     Returns True if this call made the change, False if the call had
     already been resolved (or doesn't exist).

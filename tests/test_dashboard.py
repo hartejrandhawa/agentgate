@@ -39,7 +39,7 @@ def pending_id(conn):
         conn, "pay_invoice", {"invoice_id": "INV-2", "amount": 500}
     )
     db.set_decision(conn, call_id, "require_approval", "tools.pay_invoice.rules[0]")
-    db.mark_pending(conn, call_id)
+    db.mark_pending(conn, call_id, timeout=60)
     return call_id
 
 
@@ -98,6 +98,36 @@ def test_click_after_timeout_is_a_conflict(client, conn, pending_id):
     response = client.post(f"/api/calls/{pending_id}/approve", headers=PAGE_HEADERS)
     assert response.status_code == 409
     assert db.get_call(conn, pending_id)["status"] == "timed_out"
+
+
+@pytest.fixture
+def orphan_id(conn, pending_id):
+    """A call whose proxy was killed while it waited: the deadline has passed,
+    but nobody was left to move it out of "pending"."""
+    db.mark_pending(conn, pending_id, timeout=-1)
+    return pending_id
+
+
+def test_orphaned_call_is_shown_as_expired(client, conn, orphan_id):
+    [call] = client.get("/api/calls").json()
+    assert call["status"] == "expired"
+    # Looking at the list doesn't change the log.
+    assert db.get_call(conn, orphan_id)["status"] == "pending"
+
+
+@pytest.mark.parametrize("action", ["approve", "reject"])
+def test_orphaned_call_cannot_be_decided(client, conn, orphan_id, action):
+    response = client.post(f"/api/calls/{orphan_id}/{action}", headers=PAGE_HEADERS)
+    assert response.status_code == 409
+    assert "has expired" in response.json()["detail"]
+    assert db.get_call(conn, orphan_id)["status"] == "pending"
+
+
+def test_waiting_call_comes_with_its_deadline(client, pending_id):
+    # The page counts down to this.
+    [call] = client.get("/api/calls").json()
+    assert call["status"] == "pending"
+    assert call["expires_at"] > call["ts"]
 
 
 def test_unknown_call_is_404(client):

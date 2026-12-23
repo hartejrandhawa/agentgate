@@ -147,7 +147,8 @@ The dashboard can approve payments and rewrite files, so:
 
 ## Known limits
 
-- If the proxy is killed while a call is pending, that row stays `pending`. Approving it afterwards changes nothing.
+- If the proxy is killed while a call is waiting, the dashboard keeps offering it until its approval deadline. After that it shows as `expired` and can't be approved.
+- `contains` only looks for the text you give it. An agent can still get round it by spelling or encoding a word differently, so use `deny` or `require_approval` on the whole tool when it really matters.
 - Undo covers files only, in a single workspace folder.
 - The dashboard has no login. Anyone who can use your computer can use it.
 
