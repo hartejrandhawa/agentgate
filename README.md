@@ -12,12 +12,12 @@ agent (Claude Code) --stdio--> agentgate --stdio--> real MCP server
 
 The agent sees the same tools as before. agentgate decides what happens to each call.
 
-![Dashboard with a $500 payment and a file delete waiting for approval](docs/approvals.png)
+![Dashboard with a $500 payment and a file delete waiting for approval, and a note typed for the agent](docs/approvals.png)
 
 <details>
-<summary>After approving the payment and rejecting the delete</summary>
+<summary>After approving the payment and rejecting the delete with a note</summary>
 
-![Call log showing completed, denied and rejected calls, with an undo button on file changes](docs/call-log.png)
+![Call log with the rejected delete opened to show the note the agent received, and undo buttons on file changes](docs/call-log.png)
 
 </details>
 
@@ -70,6 +70,12 @@ To guard a different server, put its command after the last `--` and write a pol
 | `agentgate --version` | Prints the installed version. |
 
 Both default to `--db agentgate.db`. The proxy and the dashboard must use the **same file**: it's how they talk to each other.
+
+## The dashboard
+
+- **Waiting for you:** each held call counts down to its timeout. If you reject one, you can tell the agent why ("use INV-5 instead"). It gets your note in the error, so it can change course.
+- **In the tab:** the title shows how many calls are waiting, like "(2) agentgate", and the icon turns amber.
+- **Recent calls:** click a row to see its full arguments and result.
 
 ## The policy file
 
