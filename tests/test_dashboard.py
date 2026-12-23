@@ -4,6 +4,8 @@ TestClient calls the app directly, as if it were a browser, without
 starting a real server or opening a port.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -155,6 +157,18 @@ def test_unknown_host_name_is_refused(db_path):
 def test_dashboard_works_before_the_proxy_has_run(tmp_path):
     client = TestClient(create_app(tmp_path / "new.db", allowed_hosts=["testserver"]))
     assert client.get("/api/calls").json() == []
+
+
+def test_overlapping_requests_all_work(db_path, conn):
+    # Two open tabs, or a click during a refresh. FastAPI then uses several
+    # threads, which SQLite connections refuse by default (see get_conn).
+    # `with` keeps one event loop for all the requests, like the real server;
+    # without it each request gets its own loop and never shares threads.
+    app = create_app(db_path, allowed_hosts=["testserver"])
+    with TestClient(app, raise_server_exceptions=False) as client:
+        with ThreadPoolExecutor(8) as pool:
+            codes = list(pool.map(lambda _: client.get("/api/calls").status_code, range(200)))
+    assert codes == [200] * 200
 
 
 # --- undo ---------------------------------------------------------------------
