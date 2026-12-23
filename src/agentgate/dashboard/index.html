@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>agentgate</title>
+<link rel="icon" id="icon" href="data:,">
 <style>
   :root {
     --bg: #f6f5f1;
@@ -11,6 +12,7 @@
     --ink: #1d1d1b;
     --muted: #6b6a64;
     --line: #e2e0d8;
+    --hover: #faf9f6;
     --wait: #b45309;
     --wait-bg: #fef3e2;
     --ok: #166534;
@@ -22,6 +24,7 @@
     :root {
       --bg: #161614; --panel: #1f1f1c; --ink: #ecebe6; --muted: #9a998f;
       --line: #33332e; --wait: #f59e0b; --wait-bg: #2d2412; --ok: #4ade80; --bad: #f87171;
+      --hover: #262622;
       --on-ok: #052e16;  /* dark text: the dark theme's green is too light for white */
     }
   }
@@ -57,7 +60,15 @@
     grid-column: 1; margin: 0; font: 0.85rem/1.4 var(--mono);
     white-space: pre-wrap; word-break: break-word;
   }
-  .card .buttons { grid-column: 2; grid-row: 1 / span 3; display: flex; gap: 0.5rem; align-items: center; }
+  .card .note { grid-column: 1; width: 100%; max-width: 32rem; margin-top: 0.25rem; }
+  .card .note:disabled { opacity: 0.5; }
+  input {
+    font: inherit; font-size: 0.9rem; color: var(--ink); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 8px; padding: 0.45rem 0.7rem;
+  }
+  input::placeholder { color: var(--muted); opacity: 1; }
+  :focus-visible { outline: 2px solid var(--wait); outline-offset: 2px; }
+  .card .buttons { grid-column: 2; grid-row: 1 / span 4; display: flex; gap: 0.5rem; align-items: center; }
   button {
     font: inherit; font-weight: 600; border-radius: 8px; padding: 0.55rem 1.1rem;
     border: 1px solid transparent; cursor: pointer;
@@ -92,7 +103,7 @@
      columns to fit their text, and long arguments pushed Undo off the screen.
      Arguments and Result have no width, so they share whatever is left. */
   table { width: 100%; min-width: 62rem; table-layout: fixed; border-collapse: collapse; }
-  .c-id { width: 3rem; } .c-time { width: 7rem; } .c-tool { width: 9rem; }
+  .c-id { width: 4.5rem; } .c-time { width: 7rem; } .c-tool { width: 9rem; }
   .c-status { width: 6.5rem; } .c-rule { width: 12rem; } .c-ms { width: 3.5rem; }
   .c-undo { width: 7rem; }
   /* Undo stays in view at the right edge while the rest scrolls under it. */
@@ -110,6 +121,30 @@
   .s-pending { color: var(--wait); }
   .s-expired { color: var(--muted); }
   .s-denied, .s-rejected, .s-timed_out, .s-failed, .s-cancelled { color: var(--bad); }
+  /* Click a row to see all of it. The button in the # column does the same, and
+     is what makes it work from the keyboard and with a screen reader. */
+  tr.call { cursor: pointer; }
+  tr.call:hover td { background: var(--hover); }
+  .toggle {
+    font: inherit; font-weight: 400; color: inherit; background: none; border: none;
+    padding: 0; border-radius: 4px; white-space: nowrap;
+  }
+  .toggle::before { content: "▸ "; }
+  .toggle[aria-expanded="true"]::before { content: "▾ "; }
+  tr.call.open td { border-bottom: none; }
+  tr.details td { position: static; padding: 0 0.75rem 1rem; }
+  /* Stays put when a narrow window scrolls the table sideways, and is never
+     wider than the window. (6rem = the page's and the cell's own padding.) */
+  .details-body { position: sticky; left: 0.75rem; max-width: calc(100vw - 6rem); }
+  .details-body h3 {
+    font-size: 0.75rem; font-weight: 600; color: var(--muted); margin: 0.75rem 0 0.25rem;
+  }
+  .details-body .meta { margin: 0.75rem 0 0; color: var(--muted); font-size: 0.85rem; overflow-wrap: anywhere; }
+  .details-body pre {
+    margin: 0; padding: 0.6rem 0.75rem; max-height: 20rem; overflow: auto;
+    font: 0.82rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+    background: var(--bg); border-radius: 8px;
+  }
   .tool-error { display: block; color: var(--bad); font-weight: 400; }
 </style>
 </head>
@@ -121,7 +156,8 @@
 <main>
   <section>
     <h2>Waiting for you</h2>
-    <div id="pending"><p class="empty">Nothing is waiting for approval.</p></div>
+    <p class="empty" id="empty">Nothing is waiting for approval.</p>
+    <div id="pending"></div>
   </section>
   <section>
     <h2>Recent calls</h2>
@@ -148,9 +184,10 @@
 // `textContent` (always shown as plain text), never with `innerHTML`.
 
 const POLL_MS = 2000;
-// What we drew last time, so we only redraw when something changed.
-let lastCallsJson = "";
-let lastPendingIds = "";
+// What's on the page now, by call id, so each refresh only touches what changed.
+const cards = new Map();  // id -> the card of a waiting call
+const rows = new Map();   // id -> {json, nodes} of a call in the table
+const openRows = new Set();  // ids of the calls whose details are showing
 
 // Build an element: el("td", {className: "num"}, "text or child", ...)
 function el(tag, props = {}, ...children) {
@@ -184,22 +221,40 @@ function tickCountdowns() {
   }
 }
 
-// The text a tool sent back, e.g. "Paid 42.50 for invoice INV-1".
-function resultText(call) {
+// What a tool sent back, e.g. "Paid 42.50 for invoice INV-1". Anything that
+// isn't text (a tool can also return images, for example) is only named.
+function resultText(call, separator = " ") {
   if (!call.result || !call.result.content) return "";
-  return call.result.content.filter(c => c.type === "text").map(c => c.text).join(" ");
+  return call.result.content.map(c => c.type === "text" ? c.text : `[${c.type}]`).join(separator);
 }
 
-async function decide(id, action, card) {
-  for (const b of card.querySelectorAll("button")) b.disabled = true;
-  const response = await fetch(`/api/calls/${id}/${action}`, {
-    method: "POST",
-    headers: {"X-Agentgate": "1"},  // proves the click came from this page (see app.py)
-  });
-  if (!response.ok) {
-    // Most likely 409: the call timed out just before the click.
+// Send a button click to the server. Returns {ok, body}, and never throws:
+// if the server can't be reached, that's just another reason it didn't work.
+async function post(path, data) {
+  // X-Agentgate proves that the click came from this page (see app.py).
+  const options = {method: "POST", headers: {"X-Agentgate": "1"}};
+  if (data) {
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(data);
+  }
+  try {
+    const response = await fetch(path, options);
     const body = await response.json().catch(() => ({}));
-    showNotice(body.detail || `Error ${response.status}`);
+    return {ok: response.ok, body: {detail: `Error ${response.status}`, ...body}};
+  } catch {
+    return {ok: false, body: {detail: "Can't reach the dashboard server, so your click may not have counted. Is it still running?"}};
+  }
+}
+
+async function decide(id, action, card, data) {
+  const controls = card.querySelectorAll("button, input");
+  for (const c of controls) c.disabled = true;
+  const {ok, body} = await post(`/api/calls/${id}/${action}`, data);
+  if (!ok) {
+    // Either the call timed out just before the click (the refresh below then
+    // removes the card), or it's still waiting and you can try again.
+    showNotice(body.detail);
+    for (const c of controls) c.disabled = false;
   }
   refresh();
 }
@@ -234,15 +289,11 @@ function undoCell(call) {
       }
       clearTimeout(timer);
       button.disabled = true;
-      const response = await fetch(`/api/calls/${call.id}/undo`, {
-        method: "POST",
-        headers: {"X-Agentgate": "1"},
-      });
-      const body = await response.json().catch(() => ({}));
-      if (response.ok) {
+      const {ok, body} = await post(`/api/calls/${call.id}/undo`);
+      if (ok) {
         showNotice("Undone: " + body.message, true);
       } else {
-        showNotice(body.detail || `Error ${response.status}`);
+        showNotice(body.detail);
         // Refused (e.g. the file changed since). The table won't redraw,
         // because nothing in the data changed, so put the button back.
         reset();
@@ -270,9 +321,19 @@ function pendingCard(call) {
   );
   const approve = el("button", {className: "approve"}, "Approve");
   const reject = el("button", {className: "reject"}, "Reject");
+  const note = el("input", {
+    className: "note", type: "text", maxLength: 500,  // same limit as app.py
+    placeholder: "If you reject: tell the agent why (optional)",
+    ariaLabel: `Note to the agent if you reject call ${call.id}`,
+  });
   approve.onclick = () => decide(call.id, "approve", card);
-  reject.onclick = () => decide(call.id, "reject", card);
-  card.append(el("div", {className: "buttons"}, approve, reject));
+  reject.onclick = () => decide(call.id, "reject", card, {note: note.value});
+  // Enter in the note does what the note is for: reject. An empty note does
+  // nothing, so a stray Enter can't decide a call.
+  note.onkeydown = event => {
+    if (event.key === "Enter" && !event.isComposing && note.value.trim()) reject.click();
+  };
+  card.append(note, el("div", {className: "buttons"}, approve, reject));
   return card;
 }
 
@@ -286,8 +347,9 @@ function callRow(call) {
   }
   const args = JSON.stringify(call.args);
   const result = resultText(call);
-  return el("tr", {},
-    el("td", {className: "num"}, call.id),
+  const toggle = el("button", {className: "toggle", ariaLabel: `Details of call ${call.id}`}, call.id);
+  const row = el("tr", {className: "call"},
+    el("td", {className: "num"}, toggle),
     el("td", {className: "num"}, timeOf(call.ts)),
     el("td", {className: "tool"}, el("code", {}, call.tool)),
     el("td", {className: "args", title: args}, args),
@@ -297,13 +359,61 @@ function callRow(call) {
     el("td", {className: "num"}, call.duration_ms == null ? "" : Math.round(call.duration_ms)),
     el("td", {}, undoCell(call)),
   );
+  const details = detailsRow(call);
+
+  const show = open => {
+    if (open) openRows.add(call.id); else openRows.delete(call.id);
+    row.classList.toggle("open", open);
+    toggle.ariaExpanded = String(open);
+    details.hidden = !open;
+  };
+  show(openRows.has(call.id));  // stay open if this row is being redrawn
+  row.onclick = event => {
+    // Not when clicking Undo, or when dragging to select some text.
+    if (event.target.closest(".undo-btn") || String(getSelection())) return;
+    show(details.hidden);
+  };
+  return [row, details];
 }
 
+// Everything about a call that the row above has to cut short.
+function detailsRow(call) {
+  const body = el("div", {className: "details-body"});
+  const add = (title, text) => {
+    if (text) body.append(el("h3", {}, title), el("pre", {}, text));
+  };
+  add("Arguments", JSON.stringify(call.args, null, 2));
+  add("Result sent to the agent", resultText(call, "\n"));
+  body.append(el("p", {className: "meta"},
+    `Received ${new Date(call.ts).toLocaleString()}` + (call.rule ? ` · decided by ${call.rule}` : "")));
+  const cell = el("td", {colSpan: 9}, body);
+  return el("tr", {className: "details"}, cell);
+}
+
+// Show the number of waiting calls in the tab itself, because you're usually
+// looking at something else when a call starts waiting. The icon changes
+// colour too: with many tabs open, it's the only part still visible.
+function updateTab(waiting) {
+  document.title = waiting ? `(${waiting}) agentgate` : "agentgate";
+  const color = waiting ? "#f59e0b" : "#8a897f";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="${color}"/></svg>`;
+  const href = "data:image/svg+xml," + encodeURIComponent(svg);
+  const icon = document.getElementById("icon");
+  if (icon.href !== href) icon.href = href;
+}
+
+// Refreshes can overlap (the timer, plus one after each click), and replies can
+// arrive out of order. These numbers let us skip a reply older than what's shown.
+let lastAsked = 0;
+let lastShown = 0;
+
 async function refresh() {
+  const asked = ++lastAsked;
   const conn = document.getElementById("conn");
   let calls;
   try {
     const response = await fetch("/api/calls?limit=100");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     calls = await response.json();
     conn.textContent = "live · updated " + new Date().toLocaleTimeString();
     conn.className = "";
@@ -313,29 +423,68 @@ async function refresh() {
     return;
   }
 
-  // Redraw the cards only when the set of waiting calls changes. Redrawing
-  // every 2 s would replace the buttons, and a click that starts on the old
-  // button and ends on the new one would be lost.
-  const pending = calls.filter(c => c.status === "pending").reverse();  // oldest first
-  const pendingIds = pending.map(c => c.id).join(",");
-  if (pendingIds !== lastPendingIds) {
-    lastPendingIds = pendingIds;
-    document.getElementById("pending").replaceChildren(
-      ...(pending.length
-        ? pending.map(pendingCard)
-        : [el("p", {className: "empty"}, "Nothing is waiting for approval.")])
-    );
-  }
+  if (asked < lastShown) return;
+  lastShown = asked;
+  drawPending(calls.filter(c => c.status === "pending").reverse());  // oldest first
+  drawCalls(calls);
+}
 
-  const callsJson = JSON.stringify(calls);
-  if (callsJson !== lastCallsJson) {
-    lastCallsJson = callsJson;
-    document.getElementById("calls").replaceChildren(...calls.map(callRow));
+// Add cards for new waiting calls and remove the ones that are done, but leave
+// the rest alone: redrawing a card would wipe a note you're typing, and lose a
+// click that starts on the old button and ends on the new one.
+function drawPending(pending) {
+  const box = document.getElementById("pending");
+  const ids = new Set(pending.map(c => c.id));
+  for (const [id, card] of cards) {
+    if (!ids.has(id)) { card.remove(); cards.delete(id); }
   }
+  for (const call of pending) {
+    if (cards.has(call.id)) continue;
+    const card = pendingCard(call);
+    cards.set(call.id, card);
+    box.append(card);  // ids only go up, so the newest belongs at the end
+  }
+  document.getElementById("empty").hidden = pending.length > 0;
+  updateTab(pending.length);
+}
+
+// The same idea for the table: only build rows for calls that are new or have
+// changed, so an open "Sure?" or half-scrolled details survive a refresh.
+function drawCalls(calls) {
+  let changed = calls.length !== rows.size;
+  const nodes = [];
+  for (const call of calls) {
+    const json = JSON.stringify(call);
+    let entry = rows.get(call.id);
+    if (!entry || entry.json !== json) {
+      entry = {json, nodes: callRow(call)};
+      rows.set(call.id, entry);
+      changed = true;
+    }
+    nodes.push(...entry.nodes);
+  }
+  if (!changed) return;
+
+  // Calls that dropped off the end of the list.
+  const ids = new Set(calls.map(c => c.id));
+  for (const id of rows.keys()) if (!ids.has(id)) rows.delete(id);
+
+  // Putting nodes back in the page takes the keyboard focus away from them.
+  const focused = document.activeElement;
+  const table = document.getElementById("calls");
+  const hadFocus = table.contains(focused);
+  table.replaceChildren(...nodes);
+  if (hadFocus) focused.focus({preventScroll: true});
 }
 
 refresh();
-setInterval(refresh, POLL_MS);
+// Once a tab has been hidden for 5 minutes, Chrome runs its normal timers only
+// once a minute. That's exactly when the "(1)" in the tab matters, and a call
+// may only wait 2 minutes. So this timer runs in a "worker" (a background
+// thread for the page), which is the usual way to avoid that slowdown.
+// https://developer.chrome.com/blog/timer-throttling-in-chrome-88
+const timer = new Worker(URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${POLL_MS})`])));
+timer.onmessage = refresh;
 setInterval(tickCountdowns, 1000);  // needs no request, so it can run every second
 </script>
 </body>
