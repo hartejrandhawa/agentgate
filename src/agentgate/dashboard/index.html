@@ -14,6 +14,7 @@
     --wait: #b45309;
     --wait-bg: #fef3e2;
     --ok: #166534;
+    --on-ok: #ffffff;  /* text on an --ok background */
     --bad: #b91c1c;
     --mono: ui-monospace, "SF Mono", Menlo, monospace;
   }
@@ -21,6 +22,7 @@
     :root {
       --bg: #161614; --panel: #1f1f1c; --ink: #ecebe6; --muted: #9a998f;
       --line: #33332e; --wait: #f59e0b; --wait-bg: #2d2412; --ok: #4ade80; --bad: #f87171;
+      --on-ok: #052e16;  /* dark text: the dark theme's green is too light for white */
     }
   }
   * { box-sizing: border-box; }
@@ -35,7 +37,7 @@
   header h1 { margin: 0; font-size: 1.15rem; letter-spacing: -0.01em; }
   #conn { color: var(--muted); font-size: 0.85rem; }
   #conn.down { color: var(--bad); }
-  main { padding: 1.5rem 2rem 3rem; max-width: 1200px; }
+  main { padding: 1.5rem 2rem 3rem; max-width: 1500px; }
   h2 {
     font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em;
     color: var(--muted); margin: 0 0 0.75rem;
@@ -61,7 +63,7 @@
     border: 1px solid transparent; cursor: pointer;
   }
   button:disabled { opacity: 0.5; cursor: default; }
-  .approve { background: var(--ok); color: #fff; }
+  .approve { background: var(--ok); color: var(--on-ok); }
   .reject { background: transparent; color: var(--bad); border-color: var(--bad); }
   .empty { color: var(--muted); }
   /* A message that pops up bottom-right after a click (red, or green if .ok). */
@@ -80,22 +82,35 @@
   .undo-note { color: var(--muted); font-size: 0.85rem; }
 
   /* Call log */
-  table {
-    width: 100%; border-collapse: collapse; background: var(--panel);
-    border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+  /* On a narrow window the table scrolls sideways inside this box, instead of
+     running off the page. The box also draws the border and rounded corners. */
+  .table-box {
+    overflow-x: auto; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 10px;
   }
+  /* "fixed" makes the column widths below count. By default the browser sizes
+     columns to fit their text, and long arguments pushed Undo off the screen.
+     Arguments and Result have no width, so they share whatever is left. */
+  table { width: 100%; min-width: 62rem; table-layout: fixed; border-collapse: collapse; }
+  .c-id { width: 3rem; } .c-time { width: 7rem; } .c-tool { width: 9rem; }
+  .c-status { width: 6.5rem; } .c-rule { width: 12rem; } .c-ms { width: 3.5rem; }
+  .c-undo { width: 7rem; }
+  /* Undo stays in view at the right edge while the rest scrolls under it. */
+  th:last-child, td:last-child { position: sticky; right: 0; background: var(--panel); }
   th, td { text-align: left; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; }
   tr:last-child td { border-bottom: none; }
-  td.num { color: var(--muted); font-variant-numeric: tabular-nums; }
+  td.num { color: var(--muted); font-size: 0.85rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
   td code, td.args { font-family: var(--mono); font-size: 0.82rem; }
-  td.args, td.result { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  td.args, td.result { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   td.result, td.rule { color: var(--muted); font-size: 0.85rem; }
+  td.tool, td.rule { overflow-wrap: anywhere; }  /* long names wrap, not overflow */
   .status { font-weight: 600; font-size: 0.85rem; }
   .s-completed { color: var(--ok); }
   .s-pending { color: var(--wait); }
+  .s-expired { color: var(--muted); }
   .s-denied, .s-rejected, .s-timed_out, .s-failed, .s-cancelled { color: var(--bad); }
-  .tool-error { color: var(--bad); font-weight: 400; }
+  .tool-error { display: block; color: var(--bad); font-weight: 400; }
 </style>
 </head>
 <body>
@@ -110,12 +125,18 @@
   </section>
   <section>
     <h2>Recent calls</h2>
-    <table>
-      <thead>
-        <tr><th>#</th><th>Time</th><th>Tool</th><th>Arguments</th><th>Status</th><th>Rule</th><th>Result</th><th>ms</th><th>Undo</th></tr>
-      </thead>
-      <tbody id="calls"></tbody>
-    </table>
+    <div class="table-box">
+      <table>
+        <thead>
+          <tr>
+            <th class="c-id">#</th><th class="c-time">Time</th><th class="c-tool">Tool</th>
+            <th>Arguments</th><th class="c-status">Status</th><th class="c-rule">Rule</th>
+            <th>Result</th><th class="c-ms">ms</th><th class="c-undo">Undo</th>
+          </tr>
+        </thead>
+        <tbody id="calls"></tbody>
+      </table>
+    </div>
   </section>
 </main>
 <p id="notice"></p>
@@ -147,8 +168,20 @@ function timeOf(ts) {
   return new Date(ts).toLocaleTimeString();
 }
 
-function secondsSince(ts) {
-  return Math.max(0, Math.round((Date.now() - new Date(ts)) / 1000));
+// How long until a waiting call times out, e.g. "times out in 1:52".
+// The deadline comes from the proxy. It's safe to compare it with this
+// browser's clock, because the dashboard only runs on the same computer.
+function timeLeft(expiresAt) {
+  const seconds = Math.ceil((new Date(expiresAt) - Date.now()) / 1000);
+  if (seconds <= 0) return "timing out…";
+  if (seconds < 60) return `times out in ${seconds} s`;
+  return `times out in ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function tickCountdowns() {
+  for (const span of document.querySelectorAll(".countdown")) {
+    span.textContent = timeLeft(span.dataset.expires);
+  }
 }
 
 // The text a tool sent back, e.g. "Paid 42.50 for invoice INV-1".
@@ -231,8 +264,8 @@ function pendingCard(call) {
   const card = el("div", {className: "card"});
   card.append(
     el("div", {className: "title"}, "#" + call.id + " ", el("code", {}, call.tool)),
-    el("div", {className: "meta"}, `${call.rule} · waiting `,
-       el("span", {className: "waited", dataset: {ts: call.ts}}, secondsSince(call.ts)), " s"),
+    el("div", {className: "meta"}, `${call.rule} · `,
+       el("span", {className: "countdown", dataset: {expires: call.expires_at}}, timeLeft(call.expires_at))),
     el("pre", {}, JSON.stringify(call.args, null, 2)),
   );
   const approve = el("button", {className: "approve"}, "Approve");
@@ -246,14 +279,17 @@ function pendingCard(call) {
 function callRow(call) {
   const status = el("span", {className: "status s-" + call.status}, call.status.replace("_", " "));
   if (call.is_error && call.status === "completed") {
-    status.append(el("span", {className: "tool-error"}, " · tool error"));
+    status.append(el("span", {className: "tool-error"}, "tool error"));
+  }
+  if (call.status === "expired") {
+    status.title = "Nobody decided in time, and the proxy stopped before it could say so. The call was not run.";
   }
   const args = JSON.stringify(call.args);
   const result = resultText(call);
   return el("tr", {},
     el("td", {className: "num"}, call.id),
     el("td", {className: "num"}, timeOf(call.ts)),
-    el("td", {}, el("code", {}, call.tool)),
+    el("td", {className: "tool"}, el("code", {}, call.tool)),
     el("td", {className: "args", title: args}, args),
     el("td", {}, status),
     el("td", {className: "rule"}, call.rule ?? ""),
@@ -289,11 +325,6 @@ async function refresh() {
         ? pending.map(pendingCard)
         : [el("p", {className: "empty"}, "Nothing is waiting for approval.")])
     );
-  } else {
-    // Same cards: just tick the "waiting N s" counters.
-    for (const span of document.querySelectorAll(".waited")) {
-      span.textContent = secondsSince(span.dataset.ts);
-    }
   }
 
   const callsJson = JSON.stringify(calls);
@@ -305,6 +336,7 @@ async function refresh() {
 
 refresh();
 setInterval(refresh, POLL_MS);
+setInterval(tickCountdowns, 1000);  // needs no request, so it can run every second
 </script>
 </body>
 </html>
