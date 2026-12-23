@@ -87,6 +87,26 @@ def test_approve_and_reject(client, conn, pending_id, action, status):
     assert db.get_call(conn, pending_id)["status"] == status
 
 
+@pytest.mark.parametrize(
+    ("sent", "saved"), [("  use INV-5 instead ", "use INV-5 instead"), ("   ", None), ("", None)]
+)
+def test_reject_with_a_note(client, conn, pending_id, sent, saved):
+    response = client.post(
+        f"/api/calls/{pending_id}/reject", headers=PAGE_HEADERS, json={"note": sent}
+    )
+    assert response.status_code == 200
+    assert response.json()["note"] == saved
+    assert db.get_call(conn, pending_id)["note"] == saved
+
+
+def test_overlong_note_is_refused_and_decides_nothing(client, conn, pending_id):
+    response = client.post(
+        f"/api/calls/{pending_id}/reject", headers=PAGE_HEADERS, json={"note": "x" * 501}
+    )
+    assert response.status_code == 422
+    assert db.get_call(conn, pending_id)["status"] == "pending"
+
+
 def test_deciding_twice_is_a_conflict(client, pending_id):
     client.post(f"/api/calls/{pending_id}/approve", headers=PAGE_HEADERS)
     response = client.post(f"/api/calls/{pending_id}/reject", headers=PAGE_HEADERS)

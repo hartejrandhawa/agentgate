@@ -154,6 +154,17 @@ def test_human_decision_only_counts_before_the_deadline(conn):
     assert db.decide_pending(conn, call_id, "approved") is True
 
 
+def test_note_is_saved_with_the_decision_or_not_at_all(conn):
+    call_id = db.insert_call(conn, "pay_invoice", {"amount": 500})
+    db.mark_pending(conn, call_id, timeout=-1)
+    assert db.decide_pending(conn, call_id, "rejected", "too late") is False
+    assert db.get_call(conn, call_id)["note"] is None
+
+    db.mark_pending(conn, call_id, timeout=60)
+    assert db.decide_pending(conn, call_id, "rejected", "use INV-5") is True
+    assert db.get_call(conn, call_id)["note"] == "use INV-5"
+
+
 # --- upgrading older files --------------------------------------------------
 
 
@@ -199,6 +210,21 @@ def test_older_file_is_upgraded_and_keeps_its_rows(old_file):
     # Its deadline is unknown, so it can't be approved.
     assert db.is_expired(row)
     assert db.decide_pending(conn, row["id"], "approved") is False
+    conn.close()
+
+
+def test_version_1_file_gets_only_what_it_lacks(old_file):
+    # A file last opened by the version that added expires_at, but not note.
+    old = sqlite3.connect(old_file, autocommit=True)
+    old.execute("ALTER TABLE calls ADD COLUMN expires_at TEXT")
+    old.execute("UPDATE calls SET expires_at = 'kept'")
+    old.execute("PRAGMA user_version = 1")
+    old.close()
+
+    conn = db.init_db(old_file)
+    [row] = db.recent_calls(conn)
+    assert (row["expires_at"], row["note"]) == ("kept", None)
+    assert db.schema_version(conn) == db.SCHEMA_VERSION
     conn.close()
 
 

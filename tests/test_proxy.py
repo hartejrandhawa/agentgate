@@ -180,6 +180,16 @@ class TestPolicyEnforcement:
         assert row["status"] == "rejected"
         assert row["duration_ms"] is None  # never forwarded
 
+    async def test_agent_is_told_the_reviewers_note(self, gate, conn):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(decide_when_pending, conn, "rejected", "use INV-5 instead")
+            result = await call(gate, "pay_invoice", {"invoice_id": "INV-2", "amount": 500})
+
+        assert result.content[0].text == (  # type: ignore[union-attr]
+            "agentgate: pay_invoice was rejected by a human reviewer, "
+            "who said: use INV-5 instead"
+        )
+
     async def test_large_payment_times_out_when_nobody_decides(self, gate, conn):
         result = await call(gate, "pay_invoice", {"invoice_id": "INV-2", "amount": 500})
 
@@ -238,10 +248,10 @@ async def wait_until_pending(conn) -> int:
             await anyio.sleep(0.01)
 
 
-async def decide_when_pending(conn, decision: str) -> None:
+async def decide_when_pending(conn, decision: str, note: str | None = None) -> None:
     """Play the human at the dashboard: wait for a pending call, then decide."""
     call_id = await wait_until_pending(conn)
-    assert db.decide_pending(conn, call_id, decision)
+    assert db.decide_pending(conn, call_id, decision, note)
 
 
 class TestUndo:

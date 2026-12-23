@@ -3,7 +3,7 @@
     GET  /                          the page (index.html)
     GET  /api/calls                 recent calls, newest first, as JSON
     POST /api/calls/{id}/approve    let a pending call go ahead
-    POST /api/calls/{id}/reject     block a pending call
+    POST /api/calls/{id}/reject     block a pending call, with an optional note to the agent
     POST /api/calls/{id}/undo       put back the file a call changed
 
 It's a separate process from the proxy. The agent starts and stops the
@@ -21,6 +21,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from agentgate import db, snapshots
@@ -108,6 +109,13 @@ def list_calls(
     return calls
 
 
+class Rejection(BaseModel):
+    """What the page sends along with Reject. FastAPI reads a parameter with a
+    pydantic model type from the request's JSON body, and checks it."""
+
+    note: str = Field(default="", max_length=500)
+
+
 # `{call_id}` in the path becomes the function's `call_id` argument, and the
 # `int` type hint makes FastAPI reject /api/calls/abc with an error (422).
 @router.post(
@@ -120,8 +128,10 @@ def approve(call_id: int, conn: Conn) -> dict[str, Any]:
 @router.post(
     "/api/calls/{call_id}/reject", dependencies=[Depends(require_dashboard_header)]
 )
-def reject(call_id: int, conn: Conn) -> dict[str, Any]:
-    return resolve(conn, call_id, "rejected")
+def reject(call_id: int, conn: Conn, body: Rejection | None = None) -> dict[str, Any]:
+    # A note of only spaces is no note. `or None` turns "" into None.
+    note = (body.note.strip() or None) if body else None
+    return resolve(conn, call_id, "rejected", note)
 
 
 @router.post("/api/calls/{call_id}/undo", dependencies=[Depends(require_dashboard_header)])
@@ -154,9 +164,11 @@ def undo_info(call: sqlite3.Row, snap: sqlite3.Row | None) -> dict[str, str | No
     return {"state": "unavailable", "reason": "the call didn't complete, so nothing changed"}
 
 
-def resolve(conn: sqlite3.Connection, call_id: int, new_status: str) -> dict[str, Any]:
+def resolve(
+    conn: sqlite3.Connection, call_id: int, new_status: str, note: str | None = None
+) -> dict[str, Any]:
     """Approve or reject a call, if it's still waiting."""
-    if db.decide_pending(conn, call_id, new_status):
+    if db.decide_pending(conn, call_id, new_status, note):
         row = db.get_call(conn, call_id)
         assert row is not None  # we just updated it
         return row_to_dict(row)
