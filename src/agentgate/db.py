@@ -75,12 +75,17 @@ CREATE TABLE IF NOT EXISTS snapshots (
 SCHEMA_VERSION = 1
 
 
-def init_db(path: str | Path) -> sqlite3.Connection:
-    """Open (or create) the database file and make sure its tables are up to date."""
+def init_db(path: str | Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
+    """Open (or create) the database file and make sure its tables are up to date.
+
+    By default Python refuses to use the connection from any thread but this
+    one. Pass check_same_thread=False only if the caller makes sure that two
+    threads never use it at the same time (the dashboard does, see get_conn).
+    """
     # autocommit=True: every statement is saved the moment it runs. Each of
     # our writes is a single statement, and we want the dashboard to see it
     # straight away, so there's nothing to gain from grouping them.
-    conn = sqlite3.connect(path, autocommit=True)
+    conn = sqlite3.connect(path, autocommit=True, check_same_thread=check_same_thread)
 
     # Rows come back as sqlite3.Row, which can be read by column name
     # (row["tool"]) as well as by position (row[2]).

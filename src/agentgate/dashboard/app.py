@@ -38,12 +38,16 @@ LOCAL_HOSTS = ["127.0.0.1", "localhost"]
 def get_conn(request: Request) -> Iterator[sqlite3.Connection]:
     """Each request gets its own database connection, closed afterwards.
 
-    FastAPI runs plain `def` endpoints on a pool of threads, and a sqlite3
-    connection belongs to the thread that opened it. One connection per
-    request avoids sharing one across threads, and opening a SQLite file is
-    cheap. The code after `yield` runs once the response has been sent.
+    One connection per request means two requests never share one, and
+    opening a SQLite file is cheap. The code after `yield` runs once the
+    endpoint is done.
+
+    FastAPI runs plain `def` functions on a pool of threads, and when requests
+    overlap, this function and the endpoint can land on different threads. So
+    we turn off sqlite3's "same thread only" check. That's safe here because
+    one request's steps run one after another, never at the same time.
     """
-    conn = db.init_db(request.app.state.db_path)
+    conn = db.init_db(request.app.state.db_path, check_same_thread=False)
     try:
         yield conn
     finally:
