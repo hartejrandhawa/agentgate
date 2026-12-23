@@ -23,6 +23,7 @@ Calls that need approval take a detour first:
 
 import json
 import sqlite3
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -76,11 +77,30 @@ def init_db(path: str | Path) -> sqlite3.Connection:
     # WAL ("write-ahead log") mode lets readers (the dashboard) read while a
     # writer (the proxy) writes, instead of one blocking the other. The
     # setting is stored in the file, so it only really needs setting once.
-    conn.execute("PRAGMA journal_mode=WAL")
+    use_wal(conn)
 
     conn.execute(SCHEMA)
     conn.execute(SNAPSHOTS_SCHEMA)
     return conn
+
+
+def use_wal(conn: sqlite3.Connection) -> None:
+    """Switch the file to WAL mode, trying again if another process is in the way.
+
+    sqlite3 normally waits up to 5 seconds for a locked file by itself, but
+    SQLite skips that wait for this one switch. Without the retry, starting
+    the proxy and the dashboard together on a new file could, rarely, crash
+    one of them with "database is locked".
+    """
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() > deadline:
+                raise
+            time.sleep(0.02)
 
 
 def now_iso() -> str:
