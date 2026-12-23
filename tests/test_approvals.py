@@ -29,13 +29,13 @@ def conn(tmp_path):
 def pending_id(conn):
     """A call that is waiting for approval."""
     call_id = db.insert_call(conn, "pay_invoice", {"amount": 500})
-    db.mark_pending(conn, call_id)
+    db.mark_pending(conn, call_id, timeout=60)
     return call_id
 
 
 async def decide_after(conn, call_id, decision, delay):
     await anyio.sleep(delay)
-    db.resolve_pending(conn, call_id, decision)
+    db.decide_pending(conn, call_id, decision)
 
 
 @pytest.mark.parametrize("decision", ["approved", "rejected"])
@@ -48,7 +48,7 @@ async def test_returns_the_humans_decision(conn, pending_id, decision):
 
 
 async def test_decision_made_before_waiting_is_seen_straight_away(conn, pending_id):
-    db.resolve_pending(conn, pending_id, "approved")
+    db.decide_pending(conn, pending_id, "approved")
     assert await approvals.wait_for_decision(conn, pending_id, timeout=5) == "approved"
 
 
@@ -63,7 +63,7 @@ async def test_a_click_after_the_timeout_changes_nothing(conn, pending_id):
     await approvals.wait_for_decision(conn, pending_id, timeout=0.05)
 
     # The human clicks Approve too late: the conditional update refuses it.
-    assert db.resolve_pending(conn, pending_id, "approved") is False
+    assert db.decide_pending(conn, pending_id, "approved") is False
     assert db.get_call(conn, pending_id)["status"] == "timed_out"
 
 
@@ -74,7 +74,7 @@ async def test_last_moment_click_wins_over_the_timeout(conn, pending_id, monkeyp
 
     def click_then_resolve(conn, call_id, new_status):
         if new_status == "timed_out":
-            real_resolve(conn, call_id, "approved")  # the click lands first
+            db.decide_pending(conn, call_id, "approved")  # the click lands first
         return real_resolve(conn, call_id, new_status)
 
     monkeypatch.setattr(db, "resolve_pending", click_then_resolve)

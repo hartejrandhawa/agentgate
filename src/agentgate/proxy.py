@@ -97,8 +97,8 @@ class AgentGate:
             )
 
         if decision.action == "require_approval":
-            db.mark_pending(self.conn, call_id)
             timeout = self.policy.approval_timeout_seconds
+            db.mark_pending(self.conn, call_id, timeout)
             logger.info(
                 "?  #%d %s is waiting for approval in the dashboard (up to %.0f s)",
                 call_id,

@@ -6,6 +6,8 @@ and can't affect each other.
 """
 
 import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -114,7 +116,7 @@ def test_recent_calls_is_newest_first_and_limited(conn):
 
 def test_mark_pending_and_resolve(conn):
     call_id = db.insert_call(conn, "pay_invoice", {"amount": 500})
-    db.mark_pending(conn, call_id)
+    db.mark_pending(conn, call_id, timeout=60)
     assert db.get_call(conn, call_id)["status"] == "pending"
 
     assert db.resolve_pending(conn, call_id, "approved") is True
@@ -124,7 +126,7 @@ def test_mark_pending_and_resolve(conn):
 def test_resolve_pending_only_works_once(conn):
     # The second attempt (say, a timeout racing a click) must not win.
     call_id = db.insert_call(conn, "pay_invoice", {"amount": 500})
-    db.mark_pending(conn, call_id)
+    db.mark_pending(conn, call_id, timeout=60)
 
     assert db.resolve_pending(conn, call_id, "approved") is True
     assert db.resolve_pending(conn, call_id, "timed_out") is False
@@ -135,6 +137,82 @@ def test_resolve_pending_ignores_calls_that_are_not_pending(conn):
     call_id = db.insert_call(conn, "list_files", {})  # status "received"
     assert db.resolve_pending(conn, call_id, "approved") is False
     assert db.resolve_pending(conn, 9999, "approved") is False  # no such call
+
+
+def test_human_decision_only_counts_before_the_deadline(conn):
+    call_id = db.insert_call(conn, "pay_invoice", {"amount": 500})
+    db.mark_pending(conn, call_id, timeout=-1)  # the deadline was a second ago
+
+    assert db.is_expired(db.get_call(conn, call_id))
+    assert db.decide_pending(conn, call_id, "approved") is False
+    # The proxy can still close it: that's how "timed_out" gets recorded.
+    assert db.resolve_pending(conn, call_id, "timed_out") is True
+    assert not db.is_expired(db.get_call(conn, call_id))
+
+    db.mark_pending(conn, call_id, timeout=60)
+    assert not db.is_expired(db.get_call(conn, call_id))
+    assert db.decide_pending(conn, call_id, "approved") is True
+
+
+# --- upgrading older files --------------------------------------------------
+
+
+# The calls table as it was before `expires_at`. Written out in full rather than
+# derived from db.SCHEMA, so later changes there can't quietly change this test.
+OLD_CALLS_TABLE = """
+CREATE TABLE calls (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT    NOT NULL,
+    tool        TEXT    NOT NULL,
+    args_json   TEXT    NOT NULL,
+    status      TEXT    NOT NULL,
+    decision    TEXT,
+    rule        TEXT,
+    result_json TEXT,
+    is_error    INTEGER,
+    duration_ms REAL
+)
+"""
+
+
+@pytest.fixture
+def old_file(tmp_path):
+    """A database as made before `expires_at` existed, with one waiting call."""
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path, autocommit=True)
+    old.execute(OLD_CALLS_TABLE)
+    old.execute(
+        "INSERT INTO calls (ts, tool, args_json, status) VALUES (?, 'pay_invoice', '{}', 'pending')",
+        (db.now_iso(),),
+    )
+    old.close()
+    return path
+
+
+def test_older_file_is_upgraded_and_keeps_its_rows(old_file):
+    conn = db.init_db(old_file)
+    [row] = db.recent_calls(conn)
+    assert row["tool"] == "pay_invoice"
+    assert row["expires_at"] is None
+    assert db.schema_version(conn) == db.SCHEMA_VERSION
+
+    # Its deadline is unknown, so it can't be approved.
+    assert db.is_expired(row)
+    assert db.decide_pending(conn, row["id"], "approved") is False
+    conn.close()
+
+
+def test_two_processes_can_upgrade_the_same_file_at_once(old_file):
+    # Threads stand in for the proxy and dashboard starting together. This also
+    # covers the switch to WAL mode, which SQLite doesn't wait for (see use_wal).
+    def open_it(_):
+        conn = db.init_db(old_file)
+        count = len(db.recent_calls(conn))
+        conn.close()
+        return count
+
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(open_it, range(8))) == [1] * 8
 
 
 def test_get_call_returns_none_for_unknown_id(conn):

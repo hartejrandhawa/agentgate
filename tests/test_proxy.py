@@ -201,7 +201,7 @@ class TestPolicyEnforcement:
             results["list"] = await call(gate, "list_files", {})
             assert "pay" not in results  # still waiting
             [pending] = [r for r in db.recent_calls(conn) if r["status"] == "pending"]
-            db.resolve_pending(conn, pending["id"], "approved")
+            db.decide_pending(conn, pending["id"], "approved")
 
         assert not results["list"].is_error
         assert not results["pay"].is_error
@@ -241,7 +241,7 @@ async def wait_until_pending(conn) -> int:
 async def decide_when_pending(conn, decision: str) -> None:
     """Play the human at the dashboard: wait for a pending call, then decide."""
     call_id = await wait_until_pending(conn)
-    assert db.resolve_pending(conn, call_id, decision)
+    assert db.decide_pending(conn, call_id, decision)
 
 
 class TestUndo:
