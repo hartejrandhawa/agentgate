@@ -145,7 +145,6 @@
     font: 0.82rem/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
     background: var(--bg); border-radius: 8px;
   }
-  .tool-error { display: block; color: var(--bad); font-weight: 400; }
 </style>
 </head>
 <body>
@@ -364,11 +363,16 @@ function pendingCard(call) {
 }
 
 function callRow(call) {
-  const status = el("span", {className: "status s-" + call.status}, call.status.replace("_", " "));
-  if (call.is_error && call.status === "completed") {
-    status.append(el("span", {className: "tool-error"}, "tool error"));
-  }
-  if (call.status === "expired") {
+  // In the log, "completed" means the server answered, even if its answer was an
+  // error. For someone reading the table that's a failed call, so say "failed".
+  const toolError = call.is_error && call.status === "completed";
+  const shown = toolError ? "failed" : call.status;
+  const status = el("span", {className: "status s-" + shown}, shown.replace("_", " "));
+  if (toolError) {
+    status.title = "The tool ran and reported an error. Click the row to see it.";
+  } else if (call.status === "failed") {
+    status.title = "The tool server stopped or didn't answer properly, so the call may have run partly.";
+  } else if (call.status === "expired") {
     status.title = "Nobody decided in time, and the proxy stopped before it could say so. The call was not run.";
   }
   const args = JSON.stringify(call.args);
