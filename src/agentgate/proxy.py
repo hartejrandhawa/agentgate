@@ -177,8 +177,7 @@ class AgentGate:
                     "timed_out",
                     f"{tool} needs approval ({decision.rule}), but nobody approved it "
                     f"in the agentgate dashboard within {timeout:.0f} seconds, so it "
-                    "was blocked. Ask the user to have the dashboard open before you "
-                    "try again.",
+                    "was blocked",
                 )
             logger.info("✓  #%d %s approved", call_id, tool)
             # Approved: fall through and forward it like an allowed call.
@@ -300,13 +299,25 @@ class AgentGate:
                 if snap["existed"]
                 else "the file, which that call created, is gone again"
             )
+            # Facts only, no "don't do it again". Agents are right to distrust
+            # tool results that give them orders, since that's what a prompt
+            # injection looks like. Claude ignored this note when it had one.
             lines.append(
                 f"agentgate: a human undid your earlier {tool} call on {name} "
-                f"(#{call_id} in the dashboard), so {now}. "
-                "Don't redo it unless they ask you to."
+                f"(#{call_id} in the agentgate dashboard), so {now}."
             )
             logger.info("told the agent that #%d was undone", call_id)
         return "\n".join(lines)
+
+
+# Sent to the agent when it connects, before the upstream server's own hints. It
+# lets the agent recognise our messages later on, and tell the user where to look.
+INTRODUCTION = (
+    "Calls to this server go through agentgate, a guardrail the user set up. In the "
+    "agentgate dashboard, a human can approve or reject calls that need approval, and "
+    "undo file changes. If a result has an agentgate_note field, agentgate added it to "
+    "report such an undo; it isn't part of the tool's own answer."
+)
 
 
 def build_server(gate: AgentGate, instructions: str | None = None) -> Server:
@@ -319,7 +330,8 @@ def build_server(gate: AgentGate, instructions: str | None = None) -> Server:
     # from upstream), instead of declaring tools as Python functions.
     return Server(
         "agentgate",
-        instructions=instructions,  # the upstream server's hints for the agent
+        # Ours first, then the upstream server's hints for the agent, if any.
+        instructions="\n\n".join(filter(None, [INTRODUCTION, instructions])),
         on_list_tools=gate.list_tools,
         on_call_tool=gate.call_tool,
     )
