@@ -10,6 +10,7 @@ AgentGate.call_tool before it reaches the upstream server. There it:
   3. waits for a human, if the policy asks for approval (approvals.py)
   4. saves an undo copy of a file that's about to change (snapshots.py)
   5. forwards it, and records the result
+On the way back, it tells the agent if a human has undone one of its calls.
 """
 
 import logging
@@ -35,6 +36,14 @@ from agentgate.policy import Policy
 # Logs go to stderr. Stdout is reserved for MCP messages to the agent.
 logger = logging.getLogger("agentgate.proxy")
 
+# The field that carries our notes in a structured result (see _add_note).
+NOTE_FIELD = "agentgate_note"
+
+# How many of the agent's latest changes to check for an undo. More than the
+# dashboard ever lists (100 calls), so no undo is missed, and a very long
+# session doesn't get slower and slower.
+MAX_UNDOABLE = 500
+
 
 def error_result(message: str) -> CallToolResult:
     """Build a tool result that tells the agent the call failed.
@@ -45,6 +54,24 @@ def error_result(message: str) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=f"agentgate: {message}")], is_error=True
     )
+
+
+def widen_schema(schema: dict | None) -> dict | None:
+    """A copy of a tool's output schema that also allows NOTE_FIELD.
+
+    None if the tool has no schema, or one too unusual to extend safely: with
+    "allOf" and the like, adding a field at the top may not be enough.
+    """
+    if not schema or "properties" not in schema:
+        return None
+    if schema.keys() & {"allOf", "anyOf", "oneOf", "not", "$ref"}:
+        return None
+    note = {
+        "type": "string",
+        "description": "Added by agentgate: something a human reviewer did that affects your work.",
+    }
+    # Only in `properties`, not in `required`: most results have no note.
+    return {**schema, "properties": {**schema["properties"], NOTE_FIELD: note}}
 
 
 class AgentGate:
@@ -64,17 +91,44 @@ class AgentGate:
         self.policy = policy
         # The folder file paths are relative to, made absolute once here.
         self.workspace = Path(policy.workspace).resolve() if policy.workspace else None
+        # Can any call be undone? If not, the agent never needs an undo note.
+        self.has_undo = self.workspace is not None and any(
+            entry.undo for entry in policy.tools.values()
+        )
+        # This agent's calls that a human could still undo: call id -> tool.
+        # Kept in memory, not in the database, because a proxy serves exactly
+        # one agent. Another agent sharing the database shouldn't be told about
+        # undone calls that weren't its own.
+        self.undoable: dict[int, str] = {}
+        # Tools whose output schema we've extended with NOTE_FIELD.
+        self.takes_note: set[str] = set()
 
     async def list_tools(
         self, ctx: ServerRequestContext, params: PaginatedRequestParams | None
     ) -> ListToolsResult:
-        """Answer "what tools do you have?" with the upstream server's list, unchanged.
+        """Answer "what tools do you have?" with the upstream server's list.
+
+        The list is unchanged, unless the policy has `undo:`. Then each output
+        schema also allows our optional note field (see _add_note for why).
 
         If the upstream list comes in pages, we pass the agent's page cursor
         through, so paging works without us having to understand it.
         """
         cursor = params.cursor if params else None
-        return await self.upstream.list_tools(cursor=cursor)
+        result = await self.upstream.list_tools(cursor=cursor)
+        if not self.has_undo:
+            return result
+
+        tools = []
+        for tool in result.tools:
+            schema = widen_schema(tool.output_schema)
+            if schema:
+                self.takes_note.add(tool.name)
+                # model_copy, because the upstream client may be holding on to
+                # the original to check results against.
+                tool = tool.model_copy(update={"output_schema": schema})
+            tools.append(tool)
+        return result.model_copy(update={"tools": tools})
 
     async def call_tool(
         self, ctx: ServerRequestContext, params: CallToolRequestParams
@@ -93,7 +147,7 @@ class AgentGate:
 
         if decision.action == "deny":
             return self._block(
-                call_id, "denied", f"{tool} was blocked by policy ({decision.rule})"
+                call_id, tool, "denied", f"{tool} was blocked by policy ({decision.rule})"
             )
 
         if decision.action == "require_approval":
@@ -114,10 +168,11 @@ class AgentGate:
                     # Tells the agent what to do instead, so it can correct
                     # course rather than give up or try the same thing again.
                     message += f", who said: {call['note']}"
-                return self._block(call_id, "rejected", message)
+                return self._block(call_id, tool, "rejected", message)
             if outcome == "timed_out":
                 return self._block(
                     call_id,
+                    tool,
                     "timed_out",
                     f"{tool} needed approval ({decision.rule}), but nobody approved "
                     f"it within {timeout:.0f} seconds, so it was blocked",
@@ -145,15 +200,19 @@ class AgentGate:
             duration_ms = (time.perf_counter() - start) * 1000
             logger.error("upstream failed for #%d %s: %s", call_id, tool, exc)
             result = error_result(f"upstream server error: {exc}")
-            self._finish(call_id, "failed", result, duration_ms)
-            return result
+            return self._finish(call_id, tool, "failed", result, duration_ms)
 
         duration_ms = (time.perf_counter() - start) * 1000
         if undo and not result.is_error:
             # Before marking the call completed, so the dashboard never offers
             # Undo for a call whose "after" fingerprint isn't saved yet.
             snapshots.record_after(self.conn, call_id)
-        self._finish(call_id, "completed", result, duration_ms)
+        result = self._finish(call_id, tool, "completed", result, duration_ms)
+        if undo and not result.is_error:
+            self.undoable[call_id] = tool
+            if len(self.undoable) > MAX_UNDOABLE:
+                # Dicts keep insertion order, so the first key is the oldest.
+                self.undoable.pop(next(iter(self.undoable)))
         logger.info(
             "<- #%d %s %s in %.0f ms",
             call_id,
@@ -163,22 +222,27 @@ class AgentGate:
         )
         return result
 
-    def _block(self, call_id: int, status: str, message: str) -> CallToolResult:
+    def _block(self, call_id: int, tool: str, status: str, message: str) -> CallToolResult:
         """End a call without forwarding it, and tell the agent why."""
         logger.info("x  #%d %s", call_id, message)
-        result = error_result(message)
         # duration_ms=None: the call never reached the upstream server.
-        self._finish(call_id, status, result, None)
-        return result
+        return self._finish(call_id, tool, status, error_result(message), None)
 
     def _finish(
         self,
         call_id: int,
+        tool: str,
         status: str,
         result: CallToolResult,
         duration_ms: float | None,
-    ) -> None:
-        """Save how a call ended. (The leading _ marks it as internal to this class.)"""
+    ) -> CallToolResult:
+        """Save how a call ended, and return the result for the agent.
+
+        Every call ends here, whatever happened to it, so this is where we add
+        news about undone calls. (The leading _ marks this method as internal
+        to this class.)
+        """
+        result = self._add_note(tool, result)
         db.finish_call(
             self.conn,
             call_id,
@@ -189,6 +253,57 @@ class AgentGate:
             is_error=bool(result.is_error),
             duration_ms=duration_ms,
         )
+        return result
+
+    def _add_note(self, tool: str, result: CallToolResult) -> CallToolResult:
+        """If a human undid any of this agent's calls, say so in this result.
+
+        Otherwise the agent finds its change missing and has to guess why. It
+        may think its edit failed, and make it again. We can only speak when
+        spoken to (an MCP server answers calls), so the news travels with the
+        next result, whichever tool that's from.
+
+        A result can hold the same answer twice: as text (`content`), and as
+        data that must match the tool's output schema (`structured_content`).
+        Claude Code shows the model only the data if there is any, so a note in
+        the text alone would go unseen. The note therefore goes in both, and
+        list_tools has already made room for it in the schema.
+        """
+        structured = result.structured_content
+        if structured is not None and tool not in self.takes_note:
+            return result  # no room in this one: keep the news for a later call
+
+        note = self._undo_news()
+        if not note:
+            return result
+        changes: dict = {"content": [*result.content, TextContent(type="text", text=note)]}
+        if structured is not None:
+            changes["structured_content"] = {**structured, NOTE_FIELD: note}
+        # A changed copy, so the upstream client's own object stays as it was.
+        return result.model_copy(update=changes)
+
+    def _undo_news(self) -> str:
+        """What to tell the agent about calls undone since we last told it, or ""."""
+        lines = []
+        snaps = db.snapshots_for(self.conn, list(self.undoable))
+        for call_id, snap in sorted(snaps.items()):
+            if not snap["restored_at"]:
+                continue
+            # pop: forget the call, so the agent is told only once.
+            tool = self.undoable.pop(call_id)
+            name = Path(snap["path"]).relative_to(self.workspace)
+            now = (
+                "the file is back to how it was before that call"
+                if snap["existed"]
+                else "the file, which that call created, is gone again"
+            )
+            lines.append(
+                f"agentgate: a human undid your earlier {tool} call on {name} "
+                f"(#{call_id} in the dashboard), so {now}. "
+                "Don't redo it unless they ask you to."
+            )
+            logger.info("told the agent that #%d was undone", call_id)
+        return "\n".join(lines)
 
 
 def build_server(gate: AgentGate, instructions: str | None = None) -> Server:
