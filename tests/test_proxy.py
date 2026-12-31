@@ -372,7 +372,7 @@ class TestAgentIsToldAboutUndo:
         assert "first" in self.texts(told)  # the tool's own answer is still there
         assert (
             f"a human undid your earlier write_file call on notes.txt (#{undone_id} in "
-            "the dashboard), so the file is back to how it was before that call"
+            "the agentgate dashboard), so the file is back to how it was before that call"
         ) in self.texts(told)
 
         # What's in the log is what the agent got, note included.
@@ -446,6 +446,13 @@ class TestAgentIsToldAboutUndo:
         for name, tool in after.items():
             assert tool.output_schema["properties"].pop(NOTE_FIELD)["type"] == "string"
             assert tool == before[name]
+
+
+async def test_agentgate_introduces_itself_before_the_upstream_hints(gate):
+    async with Client(build_server(gate, "Use list_files first.")) as agent:
+        assert agent.instructions == f"{proxy.INTRODUCTION}\n\nUse list_files first."
+    async with Client(build_server(gate)) as agent:
+        assert agent.instructions == proxy.INTRODUCTION
 
 
 async def test_tool_list_is_unchanged_without_undo_in_the_policy(gate):
