@@ -109,7 +109,7 @@ class TestPolicyEnforcement:
         return Policy.model_validate(
             {
                 "default": "allow",
-                # Short, so the timeout test doesn't take two minutes.
+                # Short, so the timeout test doesn't take five minutes.
                 "approval_timeout_seconds": 0.3,
                 "tools": {
                     "send_email": {"action": "deny"},
@@ -194,7 +194,10 @@ class TestPolicyEnforcement:
         result = await call(gate, "pay_invoice", {"invoice_id": "INV-2", "amount": 500})
 
         assert result.is_error
-        assert "nobody approved it" in result.content[0].text  # type: ignore[union-attr]
+        text = result.content[0].text  # type: ignore[union-attr]
+        assert "nobody approved it" in text
+        # The agent can't see the dashboard, so it has to be told that's the place.
+        assert "in the agentgate dashboard" in text
         [row] = db.recent_calls(conn)
         assert row["status"] == "timed_out"
 

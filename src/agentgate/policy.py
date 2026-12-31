@@ -104,8 +104,9 @@ class Policy(StrictModel):
     # `default` has no default value on purpose: for a safety setting, the
     # file should say what it wants rather than rely on a hidden choice.
     default: Action
+    # Five minutes: in real use, two was easy to miss even with the dashboard open.
     # Field(gt=0): must be greater than zero.
-    approval_timeout_seconds: float = Field(default=120, gt=0)
+    approval_timeout_seconds: float = Field(default=300, gt=0)
     # The folder that file paths in tool arguments are relative to: the
     # upstream server's workspace. Needed for `undo`. A relative path here is
     # taken from the folder agentgate runs in, which is also where the
