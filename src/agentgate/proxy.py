@@ -139,7 +139,8 @@ class AgentGate:
 
         # Write the row *before* forwarding. If the upstream call hangs or the
         # proxy crashes, the log still shows the call arrived ("received").
-        call_id = db.insert_call(self.conn, tool, args)
+        workspace = str(self.workspace) if self.workspace else None
+        call_id = db.insert_call(self.conn, tool, args, workspace)
         logger.info("-> #%d %s %s", call_id, tool, args)
 
         decision = self.policy.decide(tool, args)

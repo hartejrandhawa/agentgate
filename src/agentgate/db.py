@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS calls (
     is_error    INTEGER,            -- 1 if the tool reported an error, 0 if not
     duration_ms REAL,               -- how long upstream took
     expires_at  TEXT,               -- if it needed approval: the deadline for deciding
-    note        TEXT                -- if a human rejected it: what they told the agent
+    note        TEXT,               -- if a human rejected it: what they told the agent
+    workspace   TEXT                -- the policy's workspace folder (absolute), if it has one
 )
 """
 
@@ -74,11 +75,12 @@ CREATE TABLE IF NOT EXISTS snapshots (
 #   0: a new, empty file, or one made before we kept track (no expires_at)
 #   1: calls.expires_at added
 #   2: calls.note added
-SCHEMA_VERSION = 2
+#   3: calls.workspace added
+SCHEMA_VERSION = 3
 
 # Columns added to `calls` since version 0, for upgrading older files. To add
 # another one: put it in SCHEMA and here, and raise SCHEMA_VERSION.
-ADDED_COLUMNS = {"expires_at": "TEXT", "note": "TEXT"}
+ADDED_COLUMNS = {"expires_at": "TEXT", "note": "TEXT", "workspace": "TEXT"}
 
 
 def init_db(path: str | Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
@@ -173,15 +175,22 @@ def now_iso(plus_seconds: float = 0) -> str:
     return when.isoformat(timespec="milliseconds")
 
 
-def insert_call(conn: sqlite3.Connection, tool: str, args: dict) -> int:
-    """Record that a call arrived, and return its new row id."""
+def insert_call(
+    conn: sqlite3.Connection, tool: str, args: dict, workspace: str | None = None
+) -> int:
+    """Record that a call arrived, and return its new row id.
+
+    `workspace` is only for display: it lets the dashboard show "notes.txt"
+    rather than a long absolute path. It's saved with each call because the
+    dashboard never reads the policy, and proxies sharing a file can differ.
+    """
     # The `?` placeholders are a *parameterized query*: the values travel to
     # SQLite separately from the SQL text, so a tool name or argument like
     # "x'); DROP TABLE calls; --" is stored as plain data and can never run
     # as SQL. Never build SQL by pasting values into the string with f-strings.
     cursor = conn.execute(
-        "INSERT INTO calls (ts, tool, args_json, status) VALUES (?, ?, ?, ?)",
-        (now_iso(), tool, json.dumps(args), "received"),
+        "INSERT INTO calls (ts, tool, args_json, status, workspace) VALUES (?, ?, ?, ?, ?)",
+        (now_iso(), tool, json.dumps(args), "received", workspace),
     )
     # lastrowid is typed "int | None" because it's None for statements that
     # don't insert a row. After an INSERT it's always set; the assert says so
