@@ -1,6 +1,6 @@
 [project]
 name = "agentgate"
-version = "0.1.0"
+version = "0.2.0"
 description = "A guardrail proxy for AI agents: logs, policies, approvals and undo for MCP tool calls"
 readme = "README.md"
 authors = [
