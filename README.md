@@ -12,6 +12,8 @@ agent (Claude Code) --stdio--> agentgate --stdio--> real MCP server
 
 The agent sees the same tools as before. agentgate decides what happens to each call.
 
+It only guards calls that go through it. Claude Code's built-in tools (editing files, running commands) and its other MCP servers don't.
+
 ![Dashboard with a $500 payment and a file delete waiting for approval, and a note typed for the agent](docs/approvals.png)
 
 <details>
@@ -75,7 +77,7 @@ Both default to `--db agentgate.db`. The proxy and the dashboard must use the **
 
 - **Waiting for you:** each held call counts down to its timeout. If you reject one, you can tell the agent why ("use INV-5 instead"). It gets your note in the error, so it can change course.
 - **In the tab:** the title shows how many calls are waiting, like "(2) agentgate", and the icon turns amber.
-- **Recent calls:** click a row to see its full arguments and result.
+- **Recent calls:** click a row to see its full arguments and result. To fit more in, the table leaves the workspace folder out of paths, and shows only the changed lines of a diff. The approval card always shows the full arguments.
 
 ## The policy file
 
@@ -83,7 +85,7 @@ See [`policy.example.yaml`](policy.example.yaml) for a complete example.
 
 ```yaml
 default: allow                  # action for tools not listed below (required)
-approval_timeout_seconds: 120   # how long a call waits for approval before it's blocked
+approval_timeout_seconds: 300   # how long a call waits for approval before it's blocked
 workspace: demo_workspace       # folder that tool file paths are relative to (needed for undo)
 
 tools:
@@ -113,22 +115,22 @@ tools:
 $ uv run agentgate policy check policy.example.yaml --tool pay_invoice --args '{"amount": 500}'
 pay_invoice {"amount": 500}
   -> require_approval  (tools.pay_invoice.rules[0] (amount > 100))
-  waits up to 120 s for approval in the dashboard
+  waits up to 300 s for approval in the dashboard
 ```
 
 If other entries also matched the tool but lost to the first one, it lists them under "also matched, but ignored", so overlapping patterns don't surprise you.
 
 ### Timeouts: approval vs. the agent
 
-A call waiting for approval keeps the agent's request open. Keep `approval_timeout_seconds` **shorter** than the agent's own tool timeout, or the agent gives up first and the call is recorded as `cancelled`. In Claude Code that timeout is the `MCP_TOOL_TIMEOUT` environment variable, in milliseconds:
+A call waiting for approval keeps the agent's request open. Keep `approval_timeout_seconds` **shorter** than the agent's own tool timeout, or the agent gives up first and the call is recorded as `cancelled`.
 
-```bash
-MCP_TOOL_TIMEOUT=300000 claude   # 5 minutes
-```
+Claude Code waits long enough by default. After 2 minutes it moves the call to the background, carries on, and picks up the result once you decide (checked with version 2.1.358). It only gives up early if you've set the `MCP_TOOL_TIMEOUT` environment variable, which is in milliseconds, to less than your approval timeout.
 
 ## Undo
 
 For tools with `undo: { type: file, path_arg: … }`, agentgate saves the file's bytes (or notes that it didn't exist) before the call runs. **Undo** in the dashboard puts it back, or deletes a file the call created.
+
+agentgate then tells the agent, along with the result of its next call: "a human undid your earlier edit_file call on notes.txt…". Without that, the agent finds its change missing and may just make it again. An agent that reads structured results gets the note in an extra optional field, `agentgate_note`, which agentgate adds to each tool's output schema when the policy uses `undo:`.
 
 Undo refuses rather than doing damage:
 
