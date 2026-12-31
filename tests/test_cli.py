@@ -59,7 +59,7 @@ def test_check_reports_a_valid_file(capsys):
     assert check(EXAMPLE) == 0
     out = capsys.readouterr().out
     assert "is valid: default allow, 6 tool entries (0 patterns)" in out
-    assert "approval timeout 120 s" in out
+    assert "approval timeout 300 s" in out
 
 
 def test_check_rejects_a_broken_file(tmp_path, capsys):
@@ -99,7 +99,7 @@ def test_check_dry_runs_a_call(tool, args, expected, capsys):
 def test_check_mentions_approval_wait_and_undo(capsys):
     check(EXAMPLE, "--tool", "delete_file", "--args", '{"path": "a.txt"}')
     out = capsys.readouterr().out
-    assert "waits up to 120 s for approval" in out
+    assert "waits up to 300 s for approval" in out
     assert "saves an undo copy of the file named in its 'path' argument" in out
 
 

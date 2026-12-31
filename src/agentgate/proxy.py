@@ -174,8 +174,10 @@ class AgentGate:
                     call_id,
                     tool,
                     "timed_out",
-                    f"{tool} needed approval ({decision.rule}), but nobody approved "
-                    f"it within {timeout:.0f} seconds, so it was blocked",
+                    f"{tool} needs approval ({decision.rule}), but nobody approved it "
+                    f"in the agentgate dashboard within {timeout:.0f} seconds, so it "
+                    "was blocked. Ask the user to have the dashboard open before you "
+                    "try again.",
                 )
             logger.info("✓  #%d %s approved", call_id, tool)
             # Approved: fall through and forward it like an allowed call.
