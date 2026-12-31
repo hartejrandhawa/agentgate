@@ -433,6 +433,18 @@ class TestAgentIsToldAboutUndo:
         told = await call(gate, "read_file", {"path": "missing.txt"})
         assert "undid" in self.texts(told)
 
+    async def test_tool_without_a_schema_can_carry_the_note(self, gate, monkeypatch):
+        # Structured results are allowed without a schema: nothing to break then.
+        listed = await gate.upstream.list_tools()
+        bare = [t.model_copy(update={"output_schema": None}) for t in listed.tools]
+
+        async def list_without_schemas(cursor=None):
+            return listed.model_copy(update={"tools": bare})
+
+        monkeypatch.setattr(gate.upstream, "list_tools", list_without_schemas)
+        assert (await gate.list_tools(None, None)).tools == bare  # nothing to widen
+        assert gate.takes_note == {t.name for t in bare}
+
     async def test_only_the_latest_changes_are_remembered(self, gate, monkeypatch):
         monkeypatch.setattr(proxy, "MAX_UNDOABLE", 2)
         for _ in range(4):

@@ -100,7 +100,7 @@ class AgentGate:
         # one agent. Another agent sharing the database shouldn't be told about
         # undone calls that weren't its own.
         self.undoable: dict[int, str] = {}
-        # Tools whose output schema we've extended with NOTE_FIELD.
+        # Tools whose structured results may carry NOTE_FIELD (see list_tools).
         self.takes_note: set[str] = set()
 
     async def list_tools(
@@ -122,8 +122,9 @@ class AgentGate:
         tools = []
         for tool in result.tools:
             schema = widen_schema(tool.output_schema)
-            if schema:
+            if schema or tool.output_schema is None:  # no schema, so nothing to break
                 self.takes_note.add(tool.name)
+            if schema:
                 # model_copy, because the upstream client may be holding on to
                 # the original to check results against.
                 tool = tool.model_copy(update={"output_schema": schema})
