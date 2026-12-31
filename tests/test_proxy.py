@@ -280,6 +280,11 @@ class TestUndo:
             }
         )
 
+    async def test_workspace_is_logged_for_the_dashboard(self, gate, conn, tmp_path):
+        await call(gate, "list_files", {})
+        [row] = db.recent_calls(conn)
+        assert row["workspace"] == str((tmp_path / "workspace").resolve())
+
     async def test_overwrite_then_undo(self, gate, conn, tmp_path):
         notes = tmp_path / "workspace" / "notes.txt"
         await call(gate, "write_file", {"path": "notes.txt", "content": "first"})

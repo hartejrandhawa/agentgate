@@ -228,6 +228,32 @@ function resultText(call, separator = " ") {
   return call.result.content.map(c => c.type === "text" ? c.text : `[${c.type}]`).join(separator);
 }
 
+// Leave the workspace folder out of paths: "/Users/me/project/notes.txt" becomes
+// "notes.txt". Long paths filled the table's columns and hid the part that
+// matters. Only for the table: tooltips, details and the approval card always
+// show the full text, because that's where you check what a call really does.
+function shortPaths(text, workspace) {
+  if (!workspace) return text;
+  // Escape characters that mean something in a pattern, like "." or "(".
+  const folder = workspace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Only where a path starts (at the beginning, or after a space, quote...), so
+  // "/files" isn't cut out of the middle of "/home/files/x".
+  const start = `(^|[\\s"'\`(=])`;
+  return text
+    .replace(new RegExp(`${start}${folder}/?(?=")`, "g"), "$1.")  // the folder itself
+    .replace(new RegExp(`${start}${folder}/`, "g"), "$1");        // something in it
+}
+
+// If a result is a diff (what edit tools often send back), only the lines that
+// changed, e.g. "+- bread". Its first lines just repeat the file's path.
+function changedLines(text) {
+  const lines = text.split("\n");
+  const header = lines.findIndex((line, i) =>
+    line.startsWith("--- ") && lines[i + 1]?.startsWith("+++ ") && lines[i + 2]?.startsWith("@@"));
+  if (header < 0) return text;
+  return lines.slice(header + 3).filter(line => /^[+-]/.test(line)).join("  ") || text;
+}
+
 // Send a button click to the server. Returns {ok, body}, and never throws:
 // if the server can't be reached, that's just another reason it didn't work.
 async function post(path, data) {
@@ -352,10 +378,10 @@ function callRow(call) {
     el("td", {className: "num"}, toggle),
     el("td", {className: "num"}, timeOf(call.ts)),
     el("td", {className: "tool"}, el("code", {}, call.tool)),
-    el("td", {className: "args", title: args}, args),
+    el("td", {className: "args", title: args}, shortPaths(args, call.workspace)),
     el("td", {}, status),
     el("td", {className: "rule"}, call.rule ?? ""),
-    el("td", {className: "result", title: result}, result),
+    el("td", {className: "result", title: result}, shortPaths(changedLines(result), call.workspace)),
     el("td", {className: "num"}, call.duration_ms == null ? "" : Math.round(call.duration_ms)),
     el("td", {}, undoCell(call)),
   );

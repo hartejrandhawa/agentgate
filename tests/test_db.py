@@ -223,7 +223,7 @@ def test_version_1_file_gets_only_what_it_lacks(old_file):
 
     conn = db.init_db(old_file)
     [row] = db.recent_calls(conn)
-    assert (row["expires_at"], row["note"]) == ("kept", None)
+    assert (row["expires_at"], row["note"], row["workspace"]) == ("kept", None, None)
     assert db.schema_version(conn) == db.SCHEMA_VERSION
     conn.close()
 
