@@ -12,10 +12,10 @@ import pytest
 from mcp import Client
 from mcp.types import CallToolRequestParams
 
-from agentgate import approvals, db, snapshots
+from agentgate import approvals, db, proxy, snapshots
 from agentgate.demo_server import create_server
 from agentgate.policy import Policy
-from agentgate.proxy import AgentGate
+from agentgate.proxy import NOTE_FIELD, AgentGate, build_server
 
 # Run the `async def` tests below with anyio (installed with the MCP SDK).
 pytestmark = pytest.mark.anyio
@@ -341,3 +341,104 @@ class TestUndoThroughAPattern:
         assert db.get_snapshot(conn, row["id"]) is not None
         snapshots.restore_snapshot(conn, row["id"])
         assert notes.read_text() == "first"
+
+
+class TestAgentIsToldAboutUndo:
+    """After a human undoes a call, the agent hears about it with its next result."""
+
+    # Same policy as TestUndo: write_file and delete_file can be undone.
+    policy = TestUndo.policy
+
+    @staticmethod
+    def texts(result) -> str:
+        return "\n".join(block.text for block in result.content)
+
+    async def test_told_once_with_the_next_call(self, gate, conn):
+        await gate.list_tools(None, None)  # every client does this first
+        await call(gate, "write_file", {"path": "notes.txt", "content": "first"})
+        await call(gate, "write_file", {"path": "notes.txt", "content": "second"})
+        undone_id = db.recent_calls(conn)[0]["id"]
+        snapshots.restore_snapshot(conn, undone_id)
+
+        told = await call(gate, "read_file", {"path": "notes.txt"})
+        assert "first" in self.texts(told)  # the tool's own answer is still there
+        assert (
+            f"a human undid your earlier write_file call on notes.txt (#{undone_id} in "
+            "the dashboard), so the file is back to how it was before that call"
+        ) in self.texts(told)
+
+        # What's in the log is what the agent got, note included.
+        [row] = db.recent_calls(conn, limit=1)
+        assert json.loads(row["result_json"]) == told.model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        )
+
+        # Once is enough.
+        again = await call(gate, "read_file", {"path": "notes.txt"})
+        assert "undid" not in self.texts(again)
+
+    async def test_undoing_a_new_file_says_it_is_gone(self, gate, conn):
+        await call(gate, "write_file", {"path": "new.txt", "content": "x"})
+        snapshots.restore_snapshot(conn, db.recent_calls(conn)[0]["id"])
+
+        # A failed call carries the note too: "File not found" now makes sense.
+        told = await call(gate, "read_file", {"path": "new.txt"})
+        assert told.is_error
+        assert "so the file, which that call created, is gone again" in self.texts(told)
+
+    async def test_nothing_is_said_when_nothing_was_undone(self, gate):
+        await call(gate, "write_file", {"path": "notes.txt", "content": "x"})
+        result = await call(gate, "read_file", {"path": "notes.txt"})
+        assert len(result.content) == 1
+        assert NOTE_FIELD not in result.structured_content
+
+    async def test_another_agents_undo_is_not_mentioned(self, gate, conn, policy):
+        await call(gate, "write_file", {"path": "notes.txt", "content": "x"})
+        snapshots.restore_snapshot(conn, db.recent_calls(conn)[0]["id"])
+
+        # A second proxy on the same database file, serving a different agent.
+        other = AgentGate(gate.upstream, conn, policy)
+        result = await call(other, "list_files", {})
+        assert "undid" not in self.texts(result)
+
+    async def test_clients_that_check_the_schema_accept_the_note(self, gate, conn):
+        # Claude Code shows the model only the structured copy of a result, if
+        # there is one, and refuses fields the tool's schema doesn't allow. The
+        # SDK's client checks the same way, so a real client is the best test.
+        async with Client(build_server(gate)) as agent:
+            await agent.list_tools()
+            await agent.call_tool("write_file", {"path": "notes.txt", "content": "x"})
+            snapshots.restore_snapshot(conn, db.recent_calls(conn)[0]["id"])
+            told = await agent.call_tool("list_files", {})
+
+        assert not told.is_error
+        assert "undid your earlier write_file" in told.structured_content[NOTE_FIELD]
+
+    async def test_note_waits_for_a_result_that_can_carry_it(self, gate, conn):
+        # Without tools/list, no schema has been widened, so the note would
+        # break a structured result. An error has none, so it carries the note.
+        await call(gate, "write_file", {"path": "notes.txt", "content": "x"})
+        snapshots.restore_snapshot(conn, db.recent_calls(conn)[0]["id"])
+
+        quiet = await call(gate, "list_files", {})
+        assert "undid" not in self.texts(quiet)
+        told = await call(gate, "read_file", {"path": "missing.txt"})
+        assert "undid" in self.texts(told)
+
+    async def test_only_the_latest_changes_are_remembered(self, gate, monkeypatch):
+        monkeypatch.setattr(proxy, "MAX_UNDOABLE", 2)
+        for _ in range(4):
+            await call(gate, "write_file", {"path": "notes.txt", "content": "x"})
+        assert list(gate.undoable) == [3, 4]
+
+    async def test_tool_list_only_gains_the_optional_note(self, gate):
+        before = {t.name: t for t in (await gate.upstream.list_tools()).tools}
+        after = {t.name: t for t in (await gate.list_tools(None, None)).tools}
+        assert after.keys() == before.keys()
+        for name, tool in after.items():
+            assert tool.output_schema["properties"].pop(NOTE_FIELD)["type"] == "string"
+            assert tool == before[name]
+
+
+async def test_tool_list_is_unchanged_without_undo_in_the_policy(gate):
+    assert await gate.list_tools(None, None) == await gate.upstream.list_tools()
