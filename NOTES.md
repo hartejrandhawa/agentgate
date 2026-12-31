@@ -36,6 +36,13 @@ The docs left a few things unclear, so these were confirmed by reading
 - `await client.call_tool(name, arguments, read_timeout_seconds=None, ...)` returns a `CallToolResult`.
   The default timeout comes from `Client(read_timeout_seconds=...)`, which is `None`.
 - `CallToolResult` fields are snake_case: `content`, `structured_content`, `is_error`.
+- A result can hold the same answer twice: text in `content`, and data in `structured_content` that must
+  match the tool's output schema. **Checked with Claude Code 2.1.358:** if there is structured content, the
+  model sees only that, not the text. Fields the schema doesn't allow turn the result into an error. That's
+  why agentgate's undo note needs a field of its own in the schema (`widen_schema` in `proxy.py`).
+- Notes to the agent should state facts, not give orders. When the undo note ended with "Don't redo it",
+  Claude treated it as a possible prompt injection and ignored it. Without that line, and with agentgate
+  introducing itself in the server instructions, it told the user what had happened.
 - A tool error comes back as `is_error=True` (no exception). `MCPError` is raised only
   for protocol-level (JSON-RPC) errors.
 - `Client` has a response cache (`cache=CacheConfig()`). **Checked:** it only caches the four
